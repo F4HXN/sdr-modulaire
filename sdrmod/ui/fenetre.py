@@ -637,6 +637,9 @@ class FenetrePrincipale(QMainWindow):
             sous.setTitle("✓ Son du PC")
         entrees = [{"nom": "", "description": "Entrée par défaut"}] + lister_entrees()
         for e in entrees:
+            if e["description"].startswith("Sortie : ") and not getattr(sous, "_sorties", False):
+                sous._sorties = True
+                sous.addSection("Ce que joue le PC")
             a = QAction(e["description"], sous, checkable=True)
             a.setChecked(r.source == "son_pc" and r.son_pc_entree == e["nom"])
             a.setToolTip(e["nom"])

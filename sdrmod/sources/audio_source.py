@@ -13,7 +13,7 @@ sujet « audio » du bus. Lecture par parec (paquet pulseaudio-utils).
 
 from __future__ import annotations
 
-import json
+import os
 import queue
 import shutil
 import socket
@@ -37,23 +37,31 @@ ENTREE_IC7300 = "alsa_input.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.iec958-ste
 
 
 def lister_entrees() -> list[dict]:
-    """Entrées son de ce PC : [{"nom", "description"}], sans les moniteurs de sortie."""
-    try:
-        r = subprocess.run(["pactl", "-f", "json", "list", "sources"],
-                           capture_output=True, text=True, timeout=5)
-        sources = json.loads(r.stdout or "[]")
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return []
-    entrees = []
-    for s in sources:
-        if s["name"].endswith(".monitor"):
-            continue
-        description = s.get("description") or ""
-        if description in ("", "(null)"):
-            description = s["name"]
-        entrees.append({"nom": s["name"], "description": description})
-    return entrees
+    """Entrées son de ce PC : [{"nom", "description"}], micros et cartes d'abord, puis les
+    sorties (« moniteurs » : ce que joue le PC, navigateur, autre logiciel…).
 
+    Liste lue en texte : la sortie JSON de pactl remplace les descriptions accentuées par (null)."""
+    try:
+        r = subprocess.run(["pactl", "list", "sources"], capture_output=True, text=True, timeout=5,
+                           env={**os.environ, "LC_ALL": "C.UTF-8"})
+    except (OSError, subprocess.SubprocessError):
+        return []
+    trouvees, nom = [], None
+    for ligne in r.stdout.splitlines():
+        ligne = ligne.strip()
+        if ligne.startswith("Name: "):
+            nom = ligne[6:]
+        elif ligne.startswith("Description: ") and nom:
+            trouvees.append((nom, ligne[13:]))
+            nom = None
+    entrees, sorties = [], [{"nom": "@DEFAULT_MONITOR@", "description": "Sortie : sortie son par défaut"}]
+    for nom, description in trouvees:
+        if nom.endswith(".monitor"):
+            description = description.removeprefix("Monitor of ")
+            sorties.append({"nom": nom, "description": f"Sortie : {description}"})
+        else:
+            entrees.append({"nom": nom, "description": description})
+    return entrees + sorties
 
 class SourceAudio(Source):
     """Lit du son mono 48 kHz avec parec ; lire() rend un tableau float32 réel."""
