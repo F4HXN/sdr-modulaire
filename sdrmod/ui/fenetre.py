@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import QByteArray, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QComboBox, QInputDialog, QDockWidget, QFrame, QLabel, QMainWindow,
-                               QMessageBox, QScrollArea, QToolButton, QVBoxLayout, QWidget)
+                               QMessageBox, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..audio import SortieAudio
@@ -33,6 +33,7 @@ class DockModule(QDockWidget):
     def __init__(self, nom: str, widget: QWidget, parent) -> None:
         super().__init__(nom, parent)
         self.nom = nom
+        self.contenu = widget             # widget du module (sa politique de taille guide l'ajustement)
         self.setObjectName(f"module_{nom}")
 
         cadre = QFrame()
@@ -669,8 +670,48 @@ class FenetrePrincipale(QMainWindow):
             dock.ferme.connect(self.desactiver_module)
             self.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.docks[nom] = dock
+            self._ajuster_docks_plus_tard()
         self.statusBar().showMessage(f"Module « {nom} » ajouté", 3_000)
         return True
+
+    def _ajuster_docks_plus_tard(self) -> None:
+        """Un seul ajustement après une rafale d'ajouts ou de retraits (démarrage : tous les modules)."""
+        if not getattr(self, "_ajustement_prevu", False):
+            self._ajustement_prevu = True
+            QTimer.singleShot(0, self._ajuster_docks)
+
+    def _ajuster_docks(self) -> None:
+        """Colonne des modules à droite à la taille de leur contenu : largeur du module le plus large,
+        hauteur de chacun selon ce qu'il demande. La place restante va aux modules extensibles
+        (listes, journaux) ; s'il n'y en a pas, au dernier. Trop peu de place : partage au prorata,
+        sans descendre sous la taille minimale de chaque module."""
+        self._ajustement_prevu = False
+        docks = [d for d in self.docks.values()
+                 if self.dockWidgetArea(d) == Qt.RightDockWidgetArea and not d.isFloating() and d.isVisible()]
+        if not docks:
+            return
+        largeur = max(max(d.sizeHint().width(), d.minimumSizeHint().width()) for d in docks)
+        largeur = max(260, min(largeur, int(self.width() * 0.4)))
+        self.resizeDocks(docks, [largeur] * len(docks), Qt.Horizontal)
+
+        # Une colonne par position horizontale : on ne règle les hauteurs que des docks empilés.
+        pile = sorted((d for d in docks if abs(d.x() - docks[0].x()) < 4), key=lambda d: d.y())
+        if len(pile) < 2:
+            return
+        dispo = self.centralWidget().height() if self.centralWidget() else self.height()
+        voulu = [d.sizeHint().height() for d in pile]
+        mini = [d.minimumSizeHint().height() for d in pile]
+        extensible = [bool(d.contenu.sizePolicy().verticalPolicy().value & QSizePolicy.PolicyFlag.ExpandFlag.value) for d in pile]
+        total = sum(voulu)
+        if total <= dispo:
+            reste = dispo - total
+            cibles = [i for i, e in enumerate(extensible) if e] or [len(pile) - 1]
+            hauteurs = voulu[:]
+            for i in cibles:
+                hauteurs[i] += reste // len(cibles)
+        else:
+            hauteurs = [max(m, v * dispo // total) for v, m in zip(voulu, mini)]
+        self.resizeDocks(pile, hauteurs, Qt.Vertical)
 
     def desactiver_module(self, nom: str) -> None:
         self.modules.desactiver(nom)
@@ -679,6 +720,7 @@ class FenetrePrincipale(QMainWindow):
             dock.ferme.disconnect(self.desactiver_module)
             self.removeDockWidget(dock)
             dock.deleteLater()
+            self._ajuster_docks_plus_tard()
         self.statusBar().showMessage(f"Module « {nom} » retiré", 3_000)
 
     def recharger_module(self, nom: str) -> None:
