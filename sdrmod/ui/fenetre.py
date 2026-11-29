@@ -45,7 +45,9 @@ class DockModule(QDockWidget):
         super().__init__(nom, parent)
         self.nom = nom
         self.contenu = widget             # widget du module (sa politique de taille guide l'ajustement)
-        self.setObjectName(f"module_{nom}")
+        # Nom propre à la colonne qui défile : les dispositions d'avant (« module_… » dans la fenêtre
+        # principale) ne doivent pas les en sortir à la restauration.
+        self.setObjectName(f"colonne_module_{nom}")
 
         cadre = QFrame()
         cadre.setObjectName("cadre_module")
@@ -119,7 +121,14 @@ class FenetrePrincipale(QMainWindow):
             self.restoreState(QByteArray.fromBase64(r.etat_fenetre.encode()))
         if r.etat_modules:
             self.zone_modules.restoreState(QByteArray.fromBase64(r.etat_modules.encode()))
+        for dock in self.docks.values():               # sécurité : tout module reste dans la colonne
+            if dock.parent() is not self.zone_modules:
+                self.removeDockWidget(dock)
+                dock.setParent(self.zone_modules)
+                self.zone_modules.addDockWidget(Qt.RightDockWidgetArea, dock)
+                dock.show()
         self.dock_modules.setVisible(bool(self.docks))
+        self._ajuster_docks_plus_tard()
 
         self.regler_mode(r.mode)
         self.vue.regler_niveaux(r.niveau_min, r.niveau_max)
