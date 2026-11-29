@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import QByteArray, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QComboBox, QInputDialog, QDockWidget, QFrame, QLabel, QMainWindow,
-                               QMessageBox, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
+                               QMessageBox, QAbstractScrollArea, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..audio import SortieAudio
@@ -25,6 +25,17 @@ from .panneau import PanneauReglages, texte_plages
 from .vue_spectre import VueSpectre
 
 log = logging.getLogger(__name__)
+
+
+def extensible(widget: QWidget) -> bool:
+    """Vrai si le module a de quoi s'allonger en hauteur : lui-même en « Expanding », ou une zone
+    défilante (liste, tableau, journal) qui s'étire sans plafond. Une zone plafonnée (texte du
+    décodeur CW sur trois lignes) ne compte pas."""
+    etire = lambda w: bool(w.sizePolicy().verticalPolicy().value & QSizePolicy.PolicyFlag.ExpandFlag.value)
+    if etire(widget):
+        return True
+    return any(etire(z) and z.maximumHeight() > 2000 for z in widget.findChildren(QAbstractScrollArea)
+               if not z.isHidden())
 
 
 class DockModule(QDockWidget):
@@ -48,7 +59,16 @@ class DockModule(QDockWidget):
         contenu = QVBoxLayout(cadre)
         contenu.setContentsMargins(10, 10, 10, 10)
         contenu.addWidget(widget)
-        self.setWidget(cadre)
+        # Un module qui ne s'allonge pas (S-mètre, CW…) garde un cadre ajusté : la hauteur en trop
+        # passe sous le cadre, pas en vide à l'intérieur.
+        self.extensible = extensible(widget)
+        support = QWidget()
+        pile = QVBoxLayout(support)
+        pile.setContentsMargins(0, 0, 0, 0)
+        pile.addWidget(cadre, 1 if self.extensible else 0)
+        if not self.extensible:
+            pile.addStretch(1)
+        self.setWidget(support)
 
     def closeEvent(self, ev) -> None:
         self.ferme.emit(self.nom)
@@ -701,11 +721,11 @@ class FenetrePrincipale(QMainWindow):
         dispo = self.centralWidget().height() if self.centralWidget() else self.height()
         voulu = [d.sizeHint().height() for d in pile]
         mini = [d.minimumSizeHint().height() for d in pile]
-        extensible = [bool(d.contenu.sizePolicy().verticalPolicy().value & QSizePolicy.PolicyFlag.ExpandFlag.value) for d in pile]
+        extensibles = [d.extensible for d in pile]
         total = sum(voulu)
         if total <= dispo:
             reste = dispo - total
-            cibles = [i for i, e in enumerate(extensible) if e] or [len(pile) - 1]
+            cibles = [i for i, e in enumerate(extensibles) if e] or [len(pile) - 1]   # sinon : sous le dernier cadre
             hauteurs = voulu[:]
             for i in cibles:
                 hauteurs[i] += reste // len(cibles)
