@@ -60,6 +60,7 @@ class Reglages:
     modules_actifs: list = field(default_factory=list)
     geometrie: str = ""
     etat_fenetre: str = ""
+    etat_modules: str = ""          # disposition des modules dans la colonne de droite (qui défile)
 
     @property
     def frequence(self) -> float:

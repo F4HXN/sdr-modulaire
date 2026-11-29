@@ -5,10 +5,10 @@ from __future__ import annotations
 import logging
 
 import numpy as np
-from PySide6.QtCore import QByteArray, Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QComboBox, QInputDialog, QDockWidget, QFrame, QLabel, QMainWindow,
-                               QMessageBox, QAbstractScrollArea, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget)
+                               QMessageBox, QAbstractScrollArea, QScrollArea, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..audio import SortieAudio
@@ -117,6 +117,9 @@ class FenetrePrincipale(QMainWindow):
             self.resize(1280, 800)
         if r.etat_fenetre:
             self.restoreState(QByteArray.fromBase64(r.etat_fenetre.encode()))
+        if r.etat_modules:
+            self.zone_modules.restoreState(QByteArray.fromBase64(r.etat_modules.encode()))
+        self.dock_modules.setVisible(bool(self.docks))
 
         self.regler_mode(r.mode)
         self.vue.regler_niveaux(r.niveau_min, r.niveau_max)
@@ -172,6 +175,29 @@ class FenetrePrincipale(QMainWindow):
         dock.setWidget(defil)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
         self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+
+        # Modules : leurs docks vivent dans une fenêtre intérieure placée dans une zone qui défile,
+        # pour qu'une longue colonne de modules reste accessible (molette, barre de défilement).
+        # On peut toujours détacher, déplacer ou fermer chaque module.
+        self.zone_modules = QMainWindow()
+        self.zone_modules.setWindowFlags(Qt.Widget)
+        self.zone_modules.setDockNestingEnabled(True)
+        vide = QWidget()
+        vide.setMaximumSize(0, 0)
+        self.zone_modules.setCentralWidget(vide)
+        self.defil_modules = QScrollArea()
+        self.defil_modules.setWidget(self.zone_modules)
+        self.defil_modules.setWidgetResizable(True)
+        self.defil_modules.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.defil_modules.setFrameShape(QFrame.NoFrame)
+        self.dock_modules = QDockWidget("Modules", self)
+        self.dock_modules.setObjectName("dock_modules")
+        self.dock_modules.setWidget(self.defil_modules)
+        self.dock_modules.setTitleBarWidget(QWidget())
+        self.dock_modules.setFeatures(QDockWidget.NoDockWidgetFeatures)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.dock_modules)
+        self.dock_modules.hide()
+        self.defil_modules.viewport().installEventFilter(self)   # hauteur visible changée : on réajuste
 
         # menus
         menu = self.menuBar().addMenu("&Fichier")
@@ -686,13 +712,20 @@ class FenetrePrincipale(QMainWindow):
                 QMessageBox.warning(self, "Module", f"Le module « {nom} » n'a pas pu démarrer :\n{exc}")
             return False
         if widget is not None:
-            dock = DockModule(nom, widget, self)
+            dock = DockModule(nom, widget, self.zone_modules)
             dock.ferme.connect(self.desactiver_module)
-            self.addDockWidget(Qt.RightDockWidgetArea, dock)
+            self.zone_modules.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.docks[nom] = dock
+            self.dock_modules.show()
             self._ajuster_docks_plus_tard()
         self.statusBar().showMessage(f"Module « {nom} » ajouté", 3_000)
         return True
+
+    def eventFilter(self, objet, ev) -> bool:
+        if ev.type() == QEvent.Resize and objet is self.defil_modules.viewport():
+            if ev.size().height() != ev.oldSize().height():
+                self._ajuster_docks_plus_tard()
+        return super().eventFilter(objet, ev)
 
     def _ajuster_docks_plus_tard(self) -> None:
         """Un seul ajustement après une rafale d'ajouts ou de retraits (démarrage : tous les modules)."""
@@ -702,44 +735,44 @@ class FenetrePrincipale(QMainWindow):
 
     def _ajuster_docks(self) -> None:
         """Colonne des modules à droite à la taille de leur contenu : largeur du module le plus large,
-        hauteur de chacun selon ce qu'il demande. La place restante va aux modules extensibles
-        (listes, journaux) ; s'il n'y en a pas, au dernier. Trop peu de place : partage au prorata,
-        sans descendre sous la taille minimale de chaque module."""
+        hauteur de chacun selon ce qu'il demande. Place en plus : aux modules extensibles (listes,
+        journaux), sinon sous le dernier cadre. Place insuffisante : chaque module garde sa hauteur
+        et la colonne défile."""
         self._ajustement_prevu = False
+        zone = self.zone_modules
         docks = [d for d in self.docks.values()
-                 if self.dockWidgetArea(d) == Qt.RightDockWidgetArea and not d.isFloating() and d.isVisible()]
+                 if zone.dockWidgetArea(d) == Qt.RightDockWidgetArea and not d.isFloating() and d.isVisible()]
         if not docks:
+            zone.setMinimumHeight(0)
             return
+        barre = self.defil_modules.verticalScrollBar().sizeHint().width()
         largeur = max(max(d.sizeHint().width(), d.minimumSizeHint().width()) for d in docks)
         largeur = max(260, min(largeur, int(self.width() * 0.4)))
-        self.resizeDocks(docks, [largeur] * len(docks), Qt.Horizontal)
+        self.resizeDocks([self.dock_modules], [largeur + barre + 8], Qt.Horizontal)
 
         # Une colonne par position horizontale : on ne règle les hauteurs que des docks empilés.
         pile = sorted((d for d in docks if abs(d.x() - docks[0].x()) < 4), key=lambda d: d.y())
-        if len(pile) < 2:
-            return
-        dispo = self.centralWidget().height() if self.centralWidget() else self.height()
+        separateur = zone.style().pixelMetric(QStyle.PM_DockWidgetSeparatorExtent, None, zone)
         voulu = [d.sizeHint().height() for d in pile]
-        mini = [d.minimumSizeHint().height() for d in pile]
-        extensibles = [d.extensible for d in pile]
-        total = sum(voulu)
-        if total <= dispo:
-            reste = dispo - total
-            cibles = [i for i, e in enumerate(extensibles) if e] or [len(pile) - 1]   # sinon : sous le dernier cadre
-            hauteurs = voulu[:]
-            for i in cibles:
-                hauteurs[i] += reste // len(cibles)
-        else:
-            hauteurs = [max(m, v * dispo // total) for v, m in zip(voulu, mini)]
-        self.resizeDocks(pile, hauteurs, Qt.Vertical)
+        total = sum(voulu) + separateur * len(pile)
+        zone.setMinimumHeight(total)                  # au-delà de la hauteur visible : la colonne défile
+        dispo = max(self.defil_modules.viewport().height(), total)
+        reste = dispo - total
+        cibles = [i for i, d in enumerate(pile) if d.extensible] or [len(pile) - 1]   # sinon : sous le dernier cadre
+        hauteurs = voulu[:]
+        for i in cibles:
+            hauteurs[i] += reste // len(cibles)
+        zone.resizeDocks(pile, hauteurs, Qt.Vertical)
 
     def desactiver_module(self, nom: str) -> None:
         self.modules.desactiver(nom)
         dock = self.docks.pop(nom, None)
         if dock is not None:
             dock.ferme.disconnect(self.desactiver_module)
-            self.removeDockWidget(dock)
+            self.zone_modules.removeDockWidget(dock)
             dock.deleteLater()
+            if not self.docks:
+                self.dock_modules.hide()
             self._ajuster_docks_plus_tard()
         self.statusBar().showMessage(f"Module « {nom} » retiré", 3_000)
 
@@ -811,6 +844,7 @@ class FenetrePrincipale(QMainWindow):
         r.modules_actifs = list(self.modules.actifs)
         r.geometrie = bytes(self.saveGeometry().toBase64()).decode()
         r.etat_fenetre = bytes(self.saveState().toBase64()).decode()
+        r.etat_modules = bytes(self.zone_modules.saveState().toBase64()).decode()
         for nom in list(self.modules.actifs):
             self.modules.desactiver(nom)
         try:
