@@ -274,7 +274,10 @@ class Moteur(QObject):
         self.bus.publier("audio", audio, TAUX_AUDIO)
         self.niveau.emit(niveau)
         if self.sortie and getattr(self.source, "ecoute", True):
-            self.sortie.ecrire(audio * self.volume)
+            # IC-7300 : sa sortie USB ignore son squelch ; les haut-parleurs le suivent,
+            # les modules (décodeurs) reçoivent toujours le son
+            ferme = getattr(self.source, "squelch_ferme", None)
+            self.sortie.ecrire(audio * (0.0 if ferme else self.volume))
         return audio
 
     def _spectre_audio(self, x: np.ndarray) -> None:

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import numpy as np
 from PySide6.QtCore import QByteArray, QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QComboBox, QInputDialog, QDockWidget, QFrame, QLabel, QMainWindow,
-                               QMessageBox, QAbstractScrollArea, QScrollArea, QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
+                               QMessageBox, QAbstractScrollArea, QScrollArea, QSizePolicy, QSlider, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..audio import SortieAudio
@@ -18,6 +19,7 @@ from ..demods import decouvrir
 from ..modules import Contexte, GestionnaireModules
 from ..moteur import Moteur
 from ..sources import SOURCES, TOUTES_SOURCES, lister_entrees
+from ..sources.audio_source import plage_filtre
 from ..sources.rtlsdr_source import libelle_cle, lister_cles
 from .afficheur import AfficheurFrequence
 from .dialogue_modules import DialogueModules
@@ -79,6 +81,9 @@ class DockModule(QDockWidget):
 
 class FenetrePrincipale(QMainWindow):
     _erreur_module = Signal(object, str)
+    SILENCE_RADIO = 1.5           # s après un réglage local pendant lesquels on ne relit pas l'IC-7300
+    _t_reglage_local = 0.0
+    _suivi_en_cours = False       # vrai pendant que l'on recopie ici un réglage lu sur la radio
 
     def __init__(self, source: str | None = None) -> None:
         super().__init__()
@@ -105,6 +110,7 @@ class FenetrePrincipale(QMainWindow):
 
         self._construire_interface()
         self._connecter()
+        self._changer_volume(r.volume)
 
         self.modules = GestionnaireModules(Contexte(self.bus, self))
         self.modules.decouvrir()
@@ -168,8 +174,26 @@ class FenetrePrincipale(QMainWindow):
         self.c_pas = QComboBox()
         for p in PAS_ACCORD:
             self.c_pas.addItem(self._texte_pas(p), p)
-        self.c_pas.setCurrentIndex(max(0, self.c_pas.findData(r.pas)))
+        self.c_pas.setCurrentIndex(max(0, self.c_pas.findData(self._pas_actuel())))
         barre.addWidget(self.c_pas)
+        barre.addSeparator()
+
+        # Volume du son sur les haut-parleurs, toujours à portée (synchronisé avec le panneau).
+        barre.addWidget(QLabel(" Volume "))
+        self.s_volume = QSlider(Qt.Horizontal)
+        self.s_volume.setRange(0, 100)
+        self.s_volume.setValue(int(round(r.volume * 100)))
+        self.s_volume.setFixedWidth(130)
+        self.s_volume.setToolTip("Volume audio")
+        barre.addWidget(self.s_volume)
+        self.l_volume = QLabel()
+        self.l_volume.setMinimumWidth(44)
+        barre.addWidget(self.l_volume)
+        self.b_muet = QToolButton()
+        self.b_muet.setCheckable(True)
+        self.b_muet.setText("Muet")
+        self.b_muet.setToolTip("Couper / rétablir le son des haut-parleurs (les modules reçoivent toujours l'audio)")
+        barre.addWidget(self.b_muet)
 
         self.vue = VueSpectre()
         self.setCentralWidget(self.vue)
@@ -244,7 +268,7 @@ class FenetrePrincipale(QMainWindow):
         self.vue.clic_frequence.connect(self._clic_spectre)
         self.vue.molette.connect(self._pas)
         self.c_mode.currentTextChanged.connect(self.regler_mode)
-        self.c_pas.currentIndexChanged.connect(lambda _: setattr(self.reglages, "pas", self.c_pas.currentData()))
+        self.c_pas.currentIndexChanged.connect(lambda _: setattr(self.reglages, self._cle_pas(), self.c_pas.currentData()))
 
         p.taux_change.connect(self._changer_taux)
         p.gain_change.connect(self._changer_gain)
@@ -254,8 +278,10 @@ class FenetrePrincipale(QMainWindow):
         p.bias_t_change.connect(lambda v: self._source("bias_t", "regler_bias_t", v))
         p.largeur_change.connect(self._changer_largeur)
         p.agc_change.connect(lambda v: self._param("agc", "agc_actif", v))
-        p.squelch_change.connect(lambda v: self._param("squelch", "squelch", v))
-        p.volume_change.connect(lambda v: self._param("volume", "volume", v))
+        p.squelch_change.connect(self._changer_squelch)
+        p.volume_change.connect(self._changer_volume)
+        self.s_volume.valueChanged.connect(lambda v: self._changer_volume(v / 100))
+        self.b_muet.toggled.connect(lambda _: self._changer_volume(self.reglages.volume))
         p.fft_change.connect(lambda v: self._param("taille_fft", "taille_fft", v))
         p.moyennage_change.connect(lambda v: self._param("moyennage", "moyennage", v))
         p.zoom_change.connect(self._changer_zoom)
@@ -292,6 +318,8 @@ class FenetrePrincipale(QMainWindow):
                 return
             r.centre, r.decalage = f, 0.0
             self.moteur.centre, self.moteur.decalage = f, 0.0
+            if not self._suivi_en_cours:
+                self._t_reglage_local = time.monotonic()
             self.moteur.commande_source("regler_frequence", f)
             self._maj_vfo()
             return
@@ -320,11 +348,23 @@ class FenetrePrincipale(QMainWindow):
     def _clic_spectre(self, f: float) -> None:
         if self.reglages.source in ("son_pc", "ic7300"):
             return              # spectre du son (0–24 kHz), en marche ou non : un clic n'y désigne pas une fréquence radio
-        pas = self.reglages.pas
+        pas = self._pas_actuel()
         self.regler_frequence(round(f / pas) * pas)
 
+    def _cle_pas(self) -> str:
+        """Le pas d'accord est gardé à part pour l'IC-7300 (HF : 100 Hz) et pour la clé (VHF : 12,5 kHz)."""
+        return "pas_ic7300" if self.reglages.source == "ic7300" else "pas"
+
+    def _pas_actuel(self) -> int:
+        return getattr(self.reglages, self._cle_pas())
+
+    def _afficher_pas(self) -> None:
+        self.c_pas.blockSignals(True)
+        self.c_pas.setCurrentIndex(max(0, self.c_pas.findData(self._pas_actuel())))
+        self.c_pas.blockSignals(False)
+
     def _pas(self, n: int) -> None:
-        pas = self.reglages.pas
+        pas = self._pas_actuel()
         base = round(self.reglages.frequence / pas) * pas
         self.regler_frequence(base + n * pas)
 
@@ -337,7 +377,11 @@ class FenetrePrincipale(QMainWindow):
         largeur = r.largeurs.get(mode, classe.largeur_defaut)
         self.panneau.regler_demod(classe.largeur_min, classe.largeur_max, classe.pas_largeur, largeur)
         self.moteur.regler_mode(mode, largeur)
+        if self._ic7300():
+            self._plage_filtre_radio(mode)
         if r.source == "ic7300":
+            if not self._suivi_en_cours:
+                self._t_reglage_local = time.monotonic()
             self.moteur.commande_source("regler_mode", mode)
         if self.c_mode.currentText() != mode:
             self.c_mode.blockSignals(True)
@@ -350,14 +394,57 @@ class FenetrePrincipale(QMainWindow):
         src = self.moteur.source
         if not (self.moteur.actif and self.reglages.source == "ic7300" and hasattr(src, "frequence_radio")):
             return
+        # Réglage fait ici il y a peu : la source ne l'a peut-être pas encore pris en compte
+        # (il passe par le thread de lecture) ; relire la radio maintenant le défairait.
+        if time.monotonic() - self._t_reglage_local < self.SILENCE_RADIO:
+            return
         f, mode = src.frequence_radio, src.mode_radio
-        if mode and mode != self.reglages.mode:
-            self.regler_mode(mode)
-        if f and f != round(self.reglages.frequence):
-            self.regler_frequence(f)
+        self._suivi_en_cours = True
+        try:
+            if mode and mode != self.reglages.mode:
+                self.regler_mode(mode)
+            if f and f != round(self.reglages.frequence):
+                self.regler_frequence(f)
+        finally:
+            self._suivi_en_cours = False
+        p = self.panneau
+        if src.gain_rf_radio is not None:
+            p.afficher_gain(src.gain_rf_radio * 100 / 255)
+        if src.sql_radio is not None:
+            p.afficher_squelch(-120 + src.sql_radio * 120 / 255)
+        if src.largeur_radio is not None and p.largeur.isEnabled() and not p.largeur.hasFocus():
+            p.afficher_largeur(src.largeur_radio)
         if src.etat_cat != getattr(self, "_etat_cat", None):
             self._etat_cat = src.etat_cat
             self._maj_statut()
+
+    def _plage_filtre_radio(self, mode: str) -> None:
+        """Bande passante = filtre de l'IC-7300 : ses crans dans ce mode (fixe en FM)."""
+        plage = plage_filtre(mode)
+        src = self.moteur.source
+        actuelle = getattr(src, "largeur_radio", None)
+        if plage is None:
+            self.panneau.regler_demod(15_000, 15_000, 1, 15_000)    # FM : filtre fixe
+            return
+        mini, maxi, pas = plage
+        self.panneau.regler_demod(mini, maxi, pas, actuelle if actuelle else min(max(2_400, mini), maxi))
+
+    def _basculer_reglages_radio(self, actif: bool) -> None:
+        """Source IC-7300 en marche : squelch, gain RF et bande passante règlent la radio.
+        À l'arrêt, le panneau reprend les réglages locaux (squelch en dBFS, gain de la clé)."""
+        r, p = self.reglages, self.panneau
+        if actif:
+            self.moteur.squelch = -120.0        # pas de squelch local : celui de la radio commande
+            p.mode_ic7300(True, -120.0)
+            self._plage_filtre_radio(r.mode)
+        else:
+            self.moteur.squelch = r.squelch
+            p.mode_ic7300(False, r.squelch)
+            p.gain_auto.blockSignals(True)
+            p.gain_auto.setChecked(r.gain is None)
+            p.gain_auto.blockSignals(False)
+            p._maj_libelles()
+            self.regler_mode(r.mode)            # bande passante du démodulateur
 
     def afficher_canal(self, texte: str | None) -> None:
         """Texte affiché à côté de la fréquence (None ou vide : rien)."""
@@ -385,6 +472,19 @@ class FenetrePrincipale(QMainWindow):
         setattr(self.reglages, cle, valeur)
         setattr(self.moteur, attr, valeur)
 
+    def _changer_volume(self, v: float) -> None:
+        """Volume réglé depuis la barre ou le panneau : les deux curseurs restent d'accord."""
+        self.reglages.volume = v
+        self.moteur.volume = 0.0 if self.b_muet.isChecked() else v
+        pourcent = int(round(v * 100))
+        for curseur in (self.s_volume, self.panneau.volume):
+            if curseur.value() != pourcent:
+                curseur.blockSignals(True)
+                curseur.setValue(pourcent)
+                curseur.blockSignals(False)
+        self.l_volume.setText(f"{pourcent} %")
+        self.l_volume.setEnabled(not self.b_muet.isChecked())
+
     def _changer_zoom(self, v: float) -> None:
         if getattr(self, "_largeurs_audio", False):
             self.reglages.zoom_audio = self.moteur.zoom_audio = v
@@ -408,11 +508,31 @@ class FenetrePrincipale(QMainWindow):
         setattr(self.reglages, cle, valeur)
         self.moteur.commande_source(methode, valeur)
 
+    def _ic7300(self) -> bool:
+        """Vrai quand la source en marche est l'IC-7300 : les réglages du panneau vont à la radio."""
+        return self.moteur.actif and self.reglages.source == "ic7300"
+
+    def _vers_radio(self, methode: str, valeur) -> None:
+        self._t_reglage_local = time.monotonic()
+        self.moteur.commande_source(methode, valeur)
+
     def _changer_gain(self, g) -> None:
+        if self._ic7300():
+            self._vers_radio("regler_gain", g)      # en % ; le gain de la clé (dB) reste gardé
+            return
         self.reglages.gain = g
         self.moteur.commande_source("regler_gain", g)
 
+    def _changer_squelch(self, v: float) -> None:
+        if self._ic7300():
+            self._vers_radio("regler_sql", (v + 120) / 1.2)     # -120…0 du curseur → SQL 0…100 %
+            return
+        self._param("squelch", "squelch", v)
+
     def _changer_largeur(self, v: float) -> None:
+        if self._ic7300():
+            self._vers_radio("regler_largeur_filtre", v)
+            return
         self.reglages.largeurs[self.reglages.mode] = v
         self.moteur.regler_largeur(v)
         self._maj_vfo()
@@ -547,7 +667,7 @@ class FenetrePrincipale(QMainWindow):
                                         ("regler_ppm", r.ppm, 0),
                                         ("regler_bias_t", r.bias_t, False),
                                         ("regler_gain", r.gain, object())):
-                if valeur == defaut:
+                if valeur == defaut or (nom == "regler_gain" and r.source == "ic7300"):
                     continue
                 try:
                     getattr(src, nom)(valeur)
@@ -587,6 +707,10 @@ class FenetrePrincipale(QMainWindow):
         # et la largeur affichée est celle du son (0–4 kHz…)
         audio = actif and self.moteur.source_audio
         self.panneau.taux.setEnabled(not audio)
+        ic7300 = actif and self.reglages.source == "ic7300"
+        if ic7300 != getattr(self, "_reglages_radio", False):
+            self._reglages_radio = ic7300
+            self._basculer_reglages_radio(ic7300)
         if audio != getattr(self, "_largeurs_audio", False):
             self._largeurs_audio = audio
             if audio:
@@ -690,6 +814,7 @@ class FenetrePrincipale(QMainWindow):
             r.frequence_sdr = []
             self._maj_vfo()
         self.reglages.source = cle
+        self._afficher_pas()
         if cle == "rtlsdr" and index is not None:
             self.reglages.rtlsdr_index = index
             self.reglages.rtlsdr_serie = serie or ""

@@ -49,6 +49,7 @@ class Reglages:
     squelch: float = -120.0             # dBFS ; -120 = ouvert
     volume: float = 0.5
     pas: int = 12_500
+    pas_ic7300: int = 100               # pas d'accord avec la source IC-7300 (HF)
 
     taille_fft: int = 4096
     moyennage: float = 0.5

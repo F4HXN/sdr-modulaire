@@ -49,6 +49,11 @@ Toujours relancer les trois tests après une modification du DSP ou de l'interfa
   PipeWire choisie dans le menu Source) et « IC-7300 (serveur) » (parec vers le PC de la radio,
   TCP 4713). Le moteur passe alors à 48 kHz sans démodulation (`_traiter_audio`, spectre 0–24 kHz).
   « Son du PC » ne renvoie pas le son aux haut-parleurs (`ecoute = False`, larsen).
+  IC-7300 en marche : le panneau règle la radio (CI-V par le serveur CAT, en second) —
+  bande passante → filtre 1A 03, squelch → SQL 14 03 (haut-parleurs coupés quand 15 01 dit
+  fermé, modules toujours alimentés), gain RF → 14 02 (en %) ; valeurs relues toutes les 2 s.
+  Pas d'accord à part (`pas_ic7300`, 100 Hz). Après un réglage local, `_suivre_radio` ne relit
+  pas la radio pendant 1,5 s (sinon il défaisait le réglage pas encore parti).
 - `sdrmod/ui/` : `fenetre.py` (fenêtre principale, logique d'accord, docks des modules),
   `vue_spectre.py` (spectre + waterfall, clic/glisser/molette), `afficheur.py`
   (fréquence façon transceiver), `panneau.py` (réglages), `dialogue_modules.py`.

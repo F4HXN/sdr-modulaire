@@ -44,6 +44,8 @@ class PanneauReglages(QWidget):
     def __init__(self, r: Reglages, parent=None) -> None:
         super().__init__(parent)
         self._gains: list[float] = []
+        self.unite_gain = "dB"
+        self.squelch_radio = False      # source IC-7300 : le squelch est le SQL de la radio (en %)
         racine = QVBoxLayout(self)
 
         # --- Matériel détecté
@@ -217,7 +219,17 @@ class PanneauReglages(QWidget):
         self.m_tuner.setToolTip(infos.get("remarque", ""))
         self.m_plage.setText(texte_plages(infos.get("plages", [])) or "inconnue")
         gains = infos.get("gains") or []
-        self.m_gain.setText(f"{min(gains):.1f} à {max(gains):.1f} dB ({len(gains)} paliers)" if gains else "—")
+        self.unite_gain = infos.get("unite_gain", "dB")
+        if self.unite_gain == "%":
+            self.m_gain.setText("gain RF de la radio, 0 à 100 %")
+        else:
+            self.m_gain.setText(f"{min(gains):.1f} à {max(gains):.1f} dB ({len(gains)} paliers)" if gains else "—")
+        ajuster = infos.get("ajuster_gain", True)
+        self.b_ajuster.setEnabled(ajuster)
+        self.b_ajuster.setVisible(ajuster)
+        if not ajuster:
+            self.afficher_saturation(None)
+        self._maj_libelles()
         taux_max = infos.get("taux_max")
         self.m_taux.setText(f"{taux_max / 1e6:.3f} MS/s (stable)" if taux_max else "—")
 
@@ -268,6 +280,43 @@ class PanneauReglages(QWidget):
         self.sat_lbl.setText("aucune" if taux < 1e-4 else f"{100 * taux:.2f} %".replace(".", ","))
         self.sat_lbl.setStyleSheet("color: #ff5252; font-weight: bold" if taux > 5e-4 else "")
 
+    def mode_ic7300(self, actif: bool, squelch: float) -> None:
+        """Source IC-7300 : squelch et gain RF sont ceux de la radio ; sinon retour aux réglages locaux."""
+        self.squelch_radio = actif
+        self.squelch.setToolTip("SQL de l'IC-7300 : à gauche ouvert, à droite 100 %. Les haut-parleurs "
+                                "suivent le squelch de la radio, les modules reçoivent toujours le son."
+                                if actif else "")
+        self.gain_auto.setText("Radio" if actif else "Auto")
+        self.gain_auto.setToolTip("Coché : le gain RF réglé sur la radio n'est pas touché" if actif else "")
+        if actif:
+            self.gain_auto.blockSignals(True)
+            self.gain_auto.setChecked(False)
+            self.gain_auto.blockSignals(False)
+        else:
+            self.unite_gain = "dB"
+        self.afficher_squelch(squelch)
+
+    def afficher_squelch(self, valeur: float) -> None:
+        """Position du curseur de squelch sans rien émettre."""
+        self.squelch.blockSignals(True)
+        self.squelch.setValue(int(round(valeur)))
+        self.squelch.blockSignals(False)
+        self._maj_libelles()
+
+    def afficher_gain(self, valeur: float) -> None:
+        """Gain manuel affiché (palier le plus proche) sans rien émettre."""
+        if not self._gains or self.gain_auto.isChecked():
+            return
+        self.gain.blockSignals(True)
+        self.gain.setValue(min(range(len(self._gains)), key=lambda i: abs(self._gains[i] - valeur)))
+        self.gain.blockSignals(False)
+        self._maj_libelles()
+
+    def afficher_largeur(self, valeur: float) -> None:
+        self.largeur.blockSignals(True)
+        self.largeur.setValue(valeur)
+        self.largeur.blockSignals(False)
+
     def afficher_niveau(self, dbfs: float) -> None:
         self.niveau.setValue(int(max(-120, min(0, dbfs))))
 
@@ -294,10 +343,20 @@ class PanneauReglages(QWidget):
 
     def _maj_libelles(self) -> None:
         g = self.gain_actuel()
-        self.gain_lbl.setText("auto" if g is None else f"{g:.1f} dB".replace(".", ","))
+        if g is None:
+            self.gain_lbl.setText("radio" if self.squelch_radio else "auto")
+        elif self.unite_gain == "%":
+            self.gain_lbl.setText(f"{g:.0f} %")
+        else:
+            self.gain_lbl.setText(f"{g:.1f} dB".replace(".", ","))
         self.gain.setEnabled(not self.gain_auto.isChecked())
         s = self.squelch.value()
-        self.squelch_lbl.setText("ouvert" if s <= -120 else f"{s} dBFS")
+        if s <= -120:
+            self.squelch_lbl.setText("ouvert")
+        elif self.squelch_radio:
+            self.squelch_lbl.setText(f"{round((s + 120) / 1.2)} %")
+        else:
+            self.squelch_lbl.setText(f"{s} dBFS")
         self.n_lbl.setText(f"{self.n_min.value()} … {self.n_max.value()} dBFS")
 
     ZOOMS = (0.0, 1_000_000.0, 500_000.0, 200_000.0, 100_000.0, 50_000.0, 20_000.0)

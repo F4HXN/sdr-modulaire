@@ -140,6 +140,50 @@ def frequence_bcd(octets: bytes) -> int:
     return int("".join(f"{b >> 4}{b & 15}" for b in reversed(octets)))
 
 
+def niveau_bcd(v: int) -> bytes:
+    """Niveau CI-V 0–255 sur deux octets BCD : 255 → 02 55."""
+    v = max(0, min(255, int(v)))
+    return bytes([v // 100, (v // 10 % 10) << 4 | v % 10])
+
+
+def bcd_valeur(octets: bytes) -> int:
+    """BCD poids fort en premier : 02 55 → 255."""
+    v = 0
+    for b in octets:
+        v = v * 100 + (b >> 4) * 10 + (b & 15)
+    return v
+
+
+def largeur_filtre(mode: str | None, index: int) -> int | None:
+    """Largeur (Hz) du filtre IC-7300 pour l'index CI-V 1A 03 : de 50 en 50 Hz jusqu'à 500 Hz
+    puis de 100 en 100 Hz (BLU, CW, RTTY), de 200 en 200 Hz en AM ; None en FM (largeur fixe)."""
+    if mode == "NFM":
+        return None
+    if mode == "AM":
+        return (index + 1) * 200
+    return (index + 1) * 50 if index < 10 else 600 + (index - 10) * 100
+
+
+def index_filtre(mode: str | None, largeur: float) -> int | None:
+    """Index CI-V le plus proche d'une largeur demandée (inverse de largeur_filtre)."""
+    if mode == "NFM":
+        return None
+    if mode == "AM":
+        return max(0, min(49, round(largeur / 200) - 1))
+    if largeur <= 525:
+        return max(0, min(9, round(largeur / 50) - 1))
+    return max(10, min(40, 10 + round((largeur - 600) / 100)))
+
+
+def plage_filtre(mode: str | None) -> tuple[float, float, float] | None:
+    """(mini, maxi, pas) de la largeur du filtre de l'IC-7300 dans ce mode, None en FM."""
+    if mode == "NFM":
+        return None
+    if mode == "AM":
+        return 200.0, 10_000.0, 200.0
+    return 50.0, 3_600.0, 50.0
+
+
 class SourceIC7300(SourceAudio):
     """Son de l'IC-7300 + synchronisation de la fréquence et du mode par le serveur CAT.
 
@@ -147,7 +191,8 @@ class SourceIC7300(SourceAudio):
     la fréquence et du mode permis, émission réservée au pilote."""
 
     nom = "IC-7300 (serveur)"
-    INTERVALLE = 0.4            # s entre deux lectures de la fréquence et du mode
+    INTERVALLE = 0.4            # s entre deux lectures de la fréquence, du mode et du squelch
+    TOURS_REGLAGES = 5          # filtre, gain RF et SQL relus un tour sur cinq (2 s)
     SILENCE = 1.2               # s pendant lesquels une valeur réglée ici prime sur celle relue
 
     def __init__(self, hote: str) -> None:
@@ -156,9 +201,16 @@ class SourceIC7300(SourceAudio):
         # Lus par la fenêtre (thread GUI) : dernière fréquence (Hz) et mode connus de la radio.
         self.frequence_radio: int | None = None
         self.mode_radio: str | None = None
+        # Réglages de la radio relus (None tant qu'inconnus) : gain RF et SQL 0–255,
+        # largeur du filtre en Hz, squelch fermé (la sortie USB de la radio l'ignore).
+        self.gain_rf_radio: int | None = None
+        self.sql_radio: int | None = None
+        self.largeur_radio: int | None = None
+        self.squelch_ferme: bool | None = None
         self.etat_cat = "non relié"
         self._envois: queue.Queue = queue.Queue()
-        self._t_local = 0.0
+        self._t_local: dict[str, float] = {}     # réglage → heure du dernier envoi d'ici
+        self._index_filtre: int | None = None
         self._actif = False
         self._fil: threading.Thread | None = None
 
@@ -178,22 +230,51 @@ class SourceIC7300(SourceAudio):
             self._fil = None
         super().fermer()
 
+    def gains(self) -> list[float]:
+        return [float(p) for p in range(101)]        # gain RF de la radio, en %
+
     # appelées dans le thread de lecture du moteur (commande_source)
+    def _envoyer(self, cle: str, donnees: bytes) -> None:
+        self._t_local[cle] = time.monotonic()
+        self._envois.put(donnees)
+
     def regler_frequence(self, frequence: float) -> None:
         f = int(round(frequence))
         if f <= 0 or f == self.frequence_radio:
             return
-        self._t_local = time.monotonic()
         self.frequence_radio = f
-        self._envois.put(trame(0x05, bcd_frequence(f)))
+        self._envoyer("frequence", trame(0x05, bcd_frequence(f)))
 
     def regler_mode(self, mode: str) -> None:
         code = VERS_CIV.get(mode)
         if code is None or mode == self.mode_radio:
             return
-        self._t_local = time.monotonic()
         self.mode_radio = mode
-        self._envois.put(trame(0x06, bytes([code])))
+        self._envoyer("mode", trame(0x06, bytes([code])))
+        self._envois.put(trame(0x1A, b"\x03"))       # le filtre du nouveau mode a sa propre largeur
+
+    def regler_gain(self, gain: float | None) -> None:
+        """Gain RF de la radio en % (None : on laisse la radio telle quelle)."""
+        if gain is None:
+            return
+        v = round(gain * 255 / 100)
+        self.gain_rf_radio = v
+        self._envoyer("gain", trame(0x14, b"\x02" + niveau_bcd(v)))
+
+    def regler_sql(self, pourcent: float) -> None:
+        """SQL de la radio, 0 % (ouvert) à 100 %."""
+        v = round(max(0.0, min(100.0, pourcent)) * 255 / 100)
+        self.sql_radio = v
+        self._envoyer("sql", trame(0x14, b"\x03" + niveau_bcd(v)))
+
+    def regler_largeur_filtre(self, largeur: float) -> None:
+        """Largeur du filtre de la radio (Hz), arrondie au cran le plus proche ; rien en FM."""
+        i = index_filtre(self.mode_radio, largeur)
+        if i is None:
+            return
+        self._index_filtre = i
+        self.largeur_radio = largeur_filtre(self.mode_radio, i)
+        self._envoyer("filtre", trame(0x1A, bytes([0x03, (i // 10) << 4 | i % 10])))
 
     # ------------------------------------------------------------ CI-V
     def _boucle_cat(self) -> None:
@@ -213,7 +294,7 @@ class SourceIC7300(SourceAudio):
                 time.sleep(0.2)
 
     def _servir(self, conn: socket.socket) -> None:
-        tampon, prochaine = b"", 0.0
+        tampon, prochaine, tour = b"", 0.0, 0
         while self._actif:
             try:
                 while True:
@@ -221,7 +302,11 @@ class SourceIC7300(SourceAudio):
             except queue.Empty:
                 pass
             if time.monotonic() >= prochaine:
-                conn.sendall(trame(0x03) + trame(0x04))
+                lectures = trame(0x03) + trame(0x04) + trame(0x15, b"\x01")
+                if tour % self.TOURS_REGLAGES == 0:
+                    lectures += trame(0x1A, b"\x03") + trame(0x14, b"\x02") + trame(0x14, b"\x03")
+                conn.sendall(lectures)
+                tour += 1
                 prochaine = time.monotonic() + self.INTERVALLE
             try:
                 donnees = conn.recv(65536)
@@ -234,22 +319,39 @@ class SourceIC7300(SourceAudio):
             for t in trames:
                 self._lire_trame(t.lstrip(b"\xfe"))
 
+    def _recent(self, cle: str) -> bool:
+        """Vrai si ce réglage vient d'être envoyé d'ici : une réponse plus ancienne le déferait."""
+        return time.monotonic() - self._t_local.get(cle, 0.0) < self.SILENCE
+
     def _lire_trame(self, corps: bytes) -> None:
         """Réponses de la radio (vers n'importe quel PC) et annonces « transceive » (vers 00)."""
         if len(corps) < 3 or corps[1] != ADRESSE_RADIO:
             return
-        if time.monotonic() - self._t_local < self.SILENCE:
-            return                  # réglage local en cours : ne pas revenir en arrière
         cmd, donnees = corps[2], corps[3:]
         if cmd in (0x00, 0x03) and len(donnees) == 5:
-            self.frequence_radio = frequence_bcd(donnees)
+            if not self._recent("frequence"):
+                self.frequence_radio = frequence_bcd(donnees)
         elif cmd in (0x01, 0x04) and len(donnees) >= 1 and donnees[0] in MODES_CIV:
-            self.mode_radio = MODES_CIV[donnees[0]]
+            if not self._recent("mode"):
+                self.mode_radio = MODES_CIV[donnees[0]]
+        elif cmd == 0x15 and len(donnees) == 2 and donnees[0] == 0x01:
+            self.squelch_ferme = donnees[1] == 0x00
+        elif cmd == 0x14 and len(donnees) == 3 and donnees[0] in (0x02, 0x03):
+            v = bcd_valeur(donnees[1:])
+            if donnees[0] == 0x02 and not self._recent("gain"):
+                self.gain_rf_radio = v
+            elif donnees[0] == 0x03 and not self._recent("sql"):
+                self.sql_radio = v
+        elif cmd == 0x1A and len(donnees) == 2 and donnees[0] == 0x03:
+            if not self._recent("filtre"):
+                self._index_filtre = bcd_valeur(donnees[1:])
+                self.largeur_radio = largeur_filtre(self.mode_radio, self._index_filtre)
 
     def infos(self) -> dict:
         return {"modele": "IC-7300", "bias_t": False, "echantillonnage_direct": False,
                 "tuner": f"serveur {self.hote} (son {PORT_PULSE}, CAT {PORT_CAT})",
                 "plages": [(30e3, 74.8e6)],
-                "remarque": "Son reçu par l'IC-7300 (48 kHz), lu sur le PC de la radio. Fréquence et mode "
-                            "synchronisés avec la radio par le serveur CAT (en second d'IC-7300 Scope : "
-                            "pas d'émission depuis SDR Modulaire)."}
+                "gains": self.gains(), "unite_gain": "%", "ajuster_gain": False,
+                "remarque": "Son reçu par l'IC-7300 (48 kHz), lu sur le PC de la radio. Fréquence, mode, "
+                            "filtre, gain RF et SQL réglés sur la radio par le serveur CAT (en second "
+                            "d'IC-7300 Scope : pas d'émission depuis SDR Modulaire)."}
