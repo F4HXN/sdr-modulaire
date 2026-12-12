@@ -88,11 +88,29 @@ class VueSpectre(pg.GraphicsLayoutWidget):
         if geometrie != self._geometrie:
             if self._geometrie is not None and self._geometrie[2] != taux:
                 self._buf[:] = -150.0     # autre largeur : l'ancien waterfall ne correspond plus
+            elif self._geometrie is not None and self._geometrie[1] != centre:
+                # même largeur, autre centre (VFO au milieu, accord) : le waterfall glisse avec la fréquence
+                d = int(round((centre - self._geometrie[1]) / (taux / n * getattr(self, "_k", 1))))
+                if abs(d) >= self._buf.shape[1]:
+                    self._buf[:] = -150.0
+                elif d > 0:
+                    self._buf[:, :-d] = self._buf[:, d:]
+                    self._buf[:, -d:] = -150.0
+                elif d < 0:
+                    self._buf[:, -d:] = self._buf[:, :d]
+                    self._buf[:, :-d] = -150.0
             self._geometrie = geometrie
             self.x = (centre + (np.arange(n) - n / 2) * taux / n) / 1e6
             x0, larg = (centre - taux / 2) / 1e6, taux / 1e6
             self.p_spec.setXRange(x0, x0 + larg, padding=0)
-            self._rect = QRectF(x0, 0, larg, LIGNES_WATERFALL)
+            # colonnes du waterfall : k points du spectre chacune ; la dernière peut déborder un peu
+            # à droite (complétée) : l'image couvre m·k points, pas n, sinon elle serait comprimée
+            k = -(-n // COLONNES_MAX) if n > COLONNES_MAX else 1
+            m = -(-n // k)
+            self._k = k
+            # point i du spectre = sa fréquence ; colonne j = points j·k… : son milieu tombe sur le
+            # milieu de ces points en partant d'un demi-point plus à gauche
+            self._rect = QRectF(x0 - larg / n / 2, 0, larg * m * k / n, LIGNES_WATERFALL)
         self._dernier = db
         self.courbe.setData(self.x, db)
 
@@ -100,7 +118,8 @@ class VueSpectre(pg.GraphicsLayoutWidget):
         ligne = db
         if n > COLONNES_MAX:
             k = -(-n // COLONNES_MAX)        # n n'est plus forcément une puissance de 2 avec le zoom
-            ligne = np.pad(db, (0, k * COLONNES_MAX - n), constant_values=-150.0).reshape(COLONNES_MAX, k).max(axis=1)
+            m = -(-n // k)
+            ligne = np.pad(db, (0, m * k - n), constant_values=-150.0).reshape(m, k).max(axis=1)
         if self._buf.shape[1] != len(ligne):
             self._buf = np.full((LIGNES_WATERFALL, len(ligne)), -150.0, dtype=np.float32)
         self._buf[:-1] = self._buf[1:]

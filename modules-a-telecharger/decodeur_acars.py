@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Décodeur ACARS pour SDR Modulaire : messages des avions et des stations sol en VHF AM (131 MHz).
 
-Choix d'une liste de fréquences préenregistrées (Europe : 131,525 · 131,725 · 131,825 MHz, Amérique du
-Nord, Japon, Asie…) ou de la fréquence du VFO. Toutes les fréquences de la liste qui tombent dans la bande
+Choix d'une liste de fréquences d'Europe (131,525 · 131,725 · 131,825 MHz, avec ou sans 131,850 MHz ;
+136,750 · 136,850 · 136,900 MHz) ou de la fréquence du VFO. Toutes les fréquences de la liste qui tombent dans la bande
 reçue sont décodées en même temps, quel que soit le mode du VFO : le module extrait ses canaux des IQ.
 
 Chaîne par canal : étage commun (NCO au milieu des fréquences, décimation) → NCO du canal → 48 kHz →
@@ -17,16 +17,18 @@ de deux bits dans un même caractère, par syndromes. Même algorithme dans SDR 
 
 from __future__ import annotations
 
+import json
 import math
 import queue
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-                               QPushButton, QSizePolicy, QVBoxLayout, QWidget)
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPalette
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
+                               QListWidgetItem, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from sdrmod.dsp import NCO, Decimateur
 from sdrmod.modules import Module
@@ -37,15 +39,12 @@ LONG_FILTRE = 2 * SPB                         # filtre adapté : demi-sinusoïde
 KI, KP = 71e-7 / LONG_FILTRE, 60e-3 / LONG_FILTRE
 
 # Listes préenregistrées : (nom, fréquences en Hz). La première fréquence est celle où « Accorder » met le VFO.
+# Europe uniquement (comme SDR Web depuis le 11/12/2026) : 131,725 MHz en premier, au milieu, pour que la bande
+# reçue couvre toutes les autres.
 LISTES = [
     ("Europe : 131,525 · 131,725 · 131,825 MHz", [131_725_000, 131_525_000, 131_825_000]),
-    ("Europe principale : 131,725 MHz", [131_725_000]),
-    ("Europe : 131,525 MHz", [131_525_000]),
-    ("Europe : 131,825 MHz", [131_825_000]),
-    ("Amérique du Nord : 129,125 à 131,550 MHz", [131_550_000, 131_125_000, 130_450_000, 130_025_000, 129_125_000]),
-    ("Amérique du Nord principale : 131,550 MHz", [131_550_000]),
-    ("Japon : 131,450 MHz", [131_450_000]),
-    ("Asie et Océanie : 131,550 MHz", [131_550_000]),
+    ("Europe : 131,525 · 131,725 · 131,825 · 131,850 MHz", [131_725_000, 131_525_000, 131_825_000, 131_850_000]),
+    ("Europe : 136,750 · 136,850 · 136,900 MHz", [136_850_000, 136_750_000, 136_900_000]),
     ("Fréquence du VFO", []),
 ]
 
@@ -408,14 +407,84 @@ def texte_message(m: dict) -> str:
     return t + ("\n    " + corps.replace("\n", "\n    ") if corps else "")
 
 
+# ======================================================================= jauges
+class JaugesACARS(QWidget):
+    """Une ligne par fréquence décodée (comme SDR Web) : fréquence, barre du niveau au-dessus du bruit
+    (0 à 30 dB : cyan, jaune dès 5 dB, vert dès 10 dB), « 12 dB · 3 msg » ; la ligne s'allume à chaque message."""
+
+    LIGNE = 20
+    ECLAT = 1.2                         # s pendant lesquelles la ligne reste allumée après un message
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.canaux: list[tuple[float, float, int]] = []
+        self.vus: dict[float, int] = {}
+        self.eclats: dict[float, float] = {}
+        self.setToolTip("Niveau de chaque fréquence au-dessus du bruit (0 à 30 dB) et messages reçus ; "
+                        "la ligne s'allume à chaque message")
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(0)
+
+    def maj(self, canaux) -> None:
+        canaux = sorted(canaux)                 # par fréquence croissante
+        maintenant = time.monotonic()
+        for f, _db, n in canaux:
+            if f in self.vus and n > self.vus[f]:
+                self.eclats[f] = maintenant
+            self.vus[f] = n
+        self.canaux = canaux
+        h = len(canaux) * self.LIGNE
+        if self.height() != h:
+            self.setFixedHeight(h)
+        self.update()
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        m = p.fontMetrics()
+        larg_f = m.horizontalAdvance("000,000") + 8
+        larg_v = m.horizontalAdvance("30 dB · 999 msg") + 6
+        maintenant = time.monotonic()
+        for k, (f, db, n) in enumerate(self.canaux):
+            y = k * self.LIGNE
+            eclat = max(0.0, 1 - (maintenant - self.eclats.get(f, -9)) / self.ECLAT)
+            if eclat:
+                p.fillRect(QRectF(0, y + 1, self.width(), self.LIGNE - 2), QColor(57, 255, 159, int(70 * eclat)))
+            db = max(0, round(db))
+            p.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+            p.drawText(QRectF(2, y, larg_f, self.LIGNE), Qt.AlignVCenter | Qt.AlignLeft, mhz(f))
+            fond = QRectF(larg_f, y + 6, max(10, self.width() - larg_f - larg_v), self.LIGNE - 12)
+            p.setPen(Qt.NoPen)
+            fond_c = QColor(self.palette().color(QPalette.ColorRole.WindowText))
+            fond_c.setAlpha(30)
+            p.setBrush(fond_c)
+            p.drawRoundedRect(fond, 3, 3)
+            couleur = QColor("#39ff9f") if db >= 10 else QColor("#ffd23f") if db >= 5 else QColor("#00e5ff")
+            p.setBrush(couleur)
+            p.drawRoundedRect(QRectF(fond.x(), fond.y(), fond.width() * min(1, db / 30), fond.height()), 3, 3)
+            p.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+            p.drawText(QRectF(self.width() - larg_v, y, larg_v - 2, self.LIGNE), Qt.AlignVCenter | Qt.AlignRight,
+                       f"{db} dB · {n} msg")
+        p.end()
+
+
 # ======================================================================= module
 class DecodeurACARSModule(Module):
     nom = "Décodeur ACARS"
     description = ("Messages ACARS des avions et des stations sol (VHF AM, 131 MHz) : immatriculation, vol, label, "
-                   "texte. Fréquences préenregistrées (Europe, Amérique du Nord, Japon…) décodées ensemble.")
+                   "texte. Fréquences d'Europe (131,525 à 131,850 MHz, ou 136,750 à 136,900 MHz) décodées ensemble.")
 
     def demarrer(self) -> None:
-        self.choix = 0
+        self.fichier_reglages = self.ctx.dossier_donnees("decodeur_acars") / "reglages.json"
+        try:
+            r = json.loads(self.fichier_reglages.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            r = {}
+        self.choix = int(r.get("liste_europe", 0))     # nouvelle clé : les numéros de liste ont changé le 11/12
+        if not 0 <= self.choix < len(LISTES):
+            self.choix = 0
+        self.vides_coche = bool(r.get("vides", False))
+        self.tout: list[str] = []                      # tous les messages reçus, vides compris (Enregistrer…)
         self.vfo = self.ctx.frequence()
         self.blocs: queue.Queue = queue.Queue(maxsize=16)
         self.evenements: queue.Queue = queue.Queue()
@@ -476,7 +545,8 @@ class DecodeurACARSModule(Module):
         for nom, _ in LISTES:
             self.c_liste.addItem(nom)
         self.c_liste.setToolTip("Fréquences décodées : toutes celles de la liste qui tiennent dans la bande reçue")
-        self.c_liste.currentIndexChanged.connect(lambda i: setattr(self, "choix", i))
+        self.c_liste.setCurrentIndex(self.choix)
+        self.c_liste.currentIndexChanged.connect(self._choisir_liste)
         accorder = QPushButton("Accorder")
         accorder.setToolTip("Met la clé sur ces fréquences (VFO sur la première, en AM pour écouter)")
         accorder.clicked.connect(self.accorder)
@@ -491,6 +561,8 @@ class DecodeurACARSModule(Module):
         self.diag.setStyleSheet("color: gray")
         self.diag.setToolTip("Par fréquence : niveau du canal au-dessus du bruit et messages reçus ; avions entendus "
                              "dans les 10 dernières minutes ; part du temps réel utilisée par le module")
+        self.jauges = JaugesACARS()
+        lay.addWidget(self.jauges)
         lay.addWidget(self.diag)
         self.liste = QListWidget()
         self.liste.setWordWrap(True)
@@ -498,21 +570,48 @@ class DecodeurACARSModule(Module):
         lay.addWidget(self.liste)
         boutons = QHBoxLayout()
         effacer = QPushButton("Effacer")
-        effacer.clicked.connect(self.liste.clear)
+        effacer.clicked.connect(self._effacer)
         copier = QPushButton("Copier")
         copier.clicked.connect(self.copier)
+        enregistrer = QPushButton("Enregistrer…")
+        enregistrer.setToolTip("Enregistre tous les messages reçus (vides compris) dans un fichier texte")
+        enregistrer.clicked.connect(self.enregistrer)
         self.c_vides = QCheckBox("Messages vides")
+        self.c_vides.setChecked(self.vides_coche)
+        self.c_vides.toggled.connect(lambda _o: self._sauver_reglages())
         self.c_vides.setToolTip("Affiche aussi les accusés et messages sans texte (label _d, essais de liaison…)")
         self.c_journal = QCheckBox("Journal")
         self.c_journal.setToolTip("Enregistre les messages, horodatés, dans le dossier du module")
         self.c_journal.toggled.connect(self._basculer_journal)
-        for b in (effacer, copier, self.c_vides, self.c_journal):
+        for b in (effacer, copier, enregistrer, self.c_vides, self.c_journal):
             boutons.addWidget(b)
         lay.addLayout(boutons)
         self.minuterie = QTimer(w, interval=250, timeout=self._rafraichir)
         self.minuterie.start()
         self._rafraichir()
         return w
+
+    def _choisir_liste(self, i: int) -> None:
+        self.choix = i
+        self._sauver_reglages()
+
+    def _sauver_reglages(self) -> None:
+        vides = self.c_vides.isChecked() if hasattr(self, "c_vides") else self.vides_coche
+        try:
+            self.fichier_reglages.write_text(json.dumps({"liste_europe": self.choix, "vides": vides}), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _effacer(self) -> None:
+        self.liste.clear()
+        self.tout.clear()
+
+    def enregistrer(self) -> None:
+        chemin, _ = QFileDialog.getSaveFileName(self.liste, "Enregistrer les messages ACARS",
+                                                str(Path.home() / time.strftime("acars_%Y%m%d_%H%M%S.txt")),
+                                                "Texte (*.txt)")
+        if chemin:
+            Path(chemin).write_text("\n".join(self.tout) + "\n", encoding="utf-8")
 
     def accorder(self) -> None:
         fs = LISTES[self.choix][1]
@@ -541,6 +640,8 @@ class DecodeurACARSModule(Module):
         if m["immat"]:
             self.avions[m["immat"]] = time.monotonic()
         texte = f"{time.strftime('%H:%M:%S')}  {texte_message(m)}"
+        self.tout.append(texte)
+        del self.tout[:-2000]
         if self.journal:
             self.journal.write(texte + "\n")
             self.journal.flush()
@@ -566,10 +667,13 @@ class DecodeurACARSModule(Module):
             self.statut.setText(f"Décodage de {', '.join(mhz(c[0]) for c in e['canaux'])} MHz.{dehors}")
         maintenant = time.monotonic()
         avions = sum(maintenant - t < 600 for t in self.avions.values())
+        self.jauges.maj(e["canaux"] if time.monotonic() - e["instant"] <= 1.5 else [])
         if e["canaux"]:
-            canaux = " · ".join(f"{mhz(f)} : {d:.0f} dB, {n} msg" for f, d, n in e["canaux"])
             perdus = f" · {e['perdus']} blocs perdus" if e["perdus"] else ""
-            self.diag.setText(f"{canaux} · {avions} avion(s) · calcul {100 * e['calcul']:.0f} %{perdus}")
+            self.diag.setText(f"{avions} avion(s) entendu(s) ces 10 dernières minutes · calcul "
+                              f"{100 * e['calcul']:.0f} %{perdus}")
+        else:
+            self.diag.setText("")
 
     def arreter(self) -> None:
         self._actif = False

@@ -206,6 +206,9 @@ def chaine_complete() -> list[str]:
     mod._rafraichir()
     vus = [mod.liste.item(i).text() for i in range(mod.liste.count())]
     statut, diag = mod.statut.text(), mod.diag.text()
+    jauges = list(mod.jauges.canaux)
+    w.resize(420, 360)
+    w.grab().save(str(Path(tempfile.gettempdir()) / "acars-jauges.png"))
     mod.accorder()
     mod.arreter()
     w.deleteLater()
@@ -216,7 +219,10 @@ def chaine_complete() -> list[str]:
             + "  chaîne complète : message affiché (IQ 0,96 MS/s, liste Europe)",
             ("OK" if "131,525, 131,725, 131,825" in statut.replace("131,725, 131,525, 131,825", "131,525, 131,725, 131,825")
              else "ÉCHEC") + f"  chaîne complète : les 3 fréquences européennes décodées ({statut})",
-            ("OK" if reglages == {"f": 131_725_000, "mode": "AM"} else "ÉCHEC") + f"  Accorder : VFO {reglages}"]
+            ("OK" if reglages == {"f": 131_725_000, "mode": "AM"} else "ÉCHEC") + f"  Accorder : VFO {reglages}",
+            ("OK" if [f for f, _d, _n in jauges] == [131_525_000, 131_725_000, 131_825_000]
+             and any(n >= 1 for _f, _d, n in jauges) else "ÉCHEC")
+            + f"  jauges : une ligne par fréquence, messages comptés {[(f, round(d), n) for f, d, n in jauges]}"]
 
 
 def main() -> int:

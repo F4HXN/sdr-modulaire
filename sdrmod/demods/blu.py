@@ -31,6 +31,11 @@ class BLU(Demodulateur):
     def traiter(self, x: np.ndarray) -> np.ndarray:
         y = self.filtre.traiter(x)
         self._mesurer(y)
+        # Plancher de bruit : suit aussitôt les baisses, remonte de 1 dB/s environ (comme SDR Web).
+        p = getattr(self, "plancher", None)
+        self.plancher = self.niveau_dbfs if p is None else min(self.niveau_dbfs, p + 0.05)
+        self.modulation = {"type": "CW" if self.nom == "CW" else "BLU",
+                           "valeur": max(0.0, self.niveau_dbfs - self.plancher), "nominal": None, "max": 40.0, "unite": "dB"}
         return y.real.astype(np.float32)
 
 

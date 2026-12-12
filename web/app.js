@@ -2,9 +2,9 @@
 // SDR Web : récepteur SDR dans le navigateur (WebUSB), version web de SDR Modulaire.
 
 import { Chaine, FFT, octetsVersIQ, TAUX, MODES, LARGEURS, TAUX_AUDIO } from "./dsp.js?v=20261122-cw";
-import { CleRtlSdr } from "./rtlsdr.js?v=20261122-pll";
+import { CleRtlSdr } from "./rtlsdr.js?v=20261211-faq";
 import { SourceSimulation } from "./simulation.js?v=20261122-niveau";
-import { MODULES } from "./modules.js?v=20261124-smetre";
+import { MODULES } from "./modules.js?v=20261211-defile-tg2";
 
 const $ = s => document.querySelector(s);
 const PAS = [1, 10, 100, 1000, 2500, 5000, 6250, 8330, 10000, 12500, 25000, 100000, 1000000];
@@ -14,10 +14,25 @@ const TAILLE_FFT = 2048;
 const DEFAUT = { centre: 145_300_000, decalage: 200_000, taux: 960000, mode: "NFM", largeurs: {}, gain: null, ppm: 0,
   agc: true, direct: 0, convertisseur: 0, squelch: -120, volume: 0.5, pas: 12500, moyennage: 0.6, min: -100, max: -20, zoom: 0, modules: ["S-mètre"] };
 const R = Object.assign({}, DEFAUT, JSON.parse(localStorage.getItem("sdr-web") || "{}"));
+// Modules renommés : repris sous leur nouveau nom, avec leurs réglages (clés sdr-web/<nom>/…).
+const ANCIENS_NOMS = {};
+R.modules = R.modules.map(n => ANCIENS_NOMS[n] ?? n);
+for (const [ancien, nouveau] of Object.entries(ANCIENS_NOMS)) {
+  for (const cle of Object.keys(localStorage)) {
+    if (!cle.startsWith(`sdr-web/${ancien}/`)) continue;
+    const neuve = `sdr-web/${nouveau}/` + cle.slice(`sdr-web/${ancien}/`.length);
+    if (localStorage.getItem(neuve) === null) localStorage.setItem(neuve, localStorage.getItem(cle));
+    localStorage.removeItem(cle);
+  }
+}
 const sauver = () => localStorage.setItem("sdr-web", JSON.stringify(R));
 addEventListener("beforeunload", sauver);
 const frequence = () => R.centre + R.decalage;
-const largeur = () => R.largeurs[R.mode] || LARGEURS[R.mode];
+/** Modes du récepteur : ceux de la démodulation. */
+const MODES_RECEPTEUR = [...MODES];
+const demodulation = m => m;
+if (!MODES_RECEPTEUR.includes(R.mode)) R.mode = "NFM";   // mode retenu qui n'existe plus
+const largeur = () => R.largeurs[R.mode] || LARGEURS[demodulation(R.mode)];
 
 // ---------------------------------------------------------------- bus des modules
 const abonnes = { niveau: new Set(), audio: new Set(), iq: new Set(), vfo: new Set(), fm: new Set() };
@@ -29,6 +44,7 @@ function publier(sujet, ...args) {
 
 // ---------------------------------------------------------------- moteur
 let source = null, chaine = null, fft = null, audio = null, sortie = null, minuterie = null;
+let modulesRemis = false;   // vrai une fois les modules de la dernière visite remis (voir la fin du fichier)
 const etatDC = { dr: 0, di: 0 };
 let moyenne = null, dernierSpectre = null;
 
@@ -36,7 +52,7 @@ let moyenne = null, dernierSpectre = null;
 // (jusqu'à 65 536 points) pour garder le détail ; on n'affiche que la fenêtre [vue.a, vue.b] (Hz, par rapport
 // au centre de la clé). La vue reste fixe pendant l'accord et se recentre si le VFO approche de son bord.
 const ZOOMS = [0, 1_000_000, 500_000, 200_000, 100_000, 50_000, 20_000];
-const vue = { a: 0, b: 0, centre: 0 };
+const vue = { a: 0, b: 0, centre: 0, surSignal: false };   // surSignal : canal choisi, « Toute la bande » centrée sur le VFO
 function tailleFFT(bloc) {
   if (!R.zoom || R.zoom >= R.taux) return TAILLE_FFT;
   let n = TAILLE_FFT; const voulu = TAILLE_FFT * R.taux / R.zoom;
@@ -46,7 +62,7 @@ function tailleFFT(bloc) {
 function majVue(recentrer = false) {
   const large = !R.zoom || R.zoom >= R.taux, l = large ? R.taux : R.zoom, demi = R.taux / 2 - l / 2;
   const avant = vue.centre;
-  if (large) vue.centre = 0;
+  if (large) vue.centre = vue.surSignal ? DECALAGE_VFO * R.taux : 0;
   else if (recentrer || R.decalage < vue.a + 0.1 * l || R.decalage > vue.b - 0.1 * l) vue.centre = Math.max(-demi, Math.min(demi, R.decalage));
   vue.a = vue.centre - l / 2; vue.b = vue.centre + l / 2;
   return vue.centre !== avant;
@@ -102,7 +118,7 @@ function traiterBloc(octets) {
   const a = chaine.traiter(ir, ii, R.decalage, surMultiplex);
   publier("niveau", chaine.niveau, chaine.modulation);
   publier("audio", a, TAUX_AUDIO);
-  if (sortie) {
+  if (sortie && !sonCoupe.size) {
     const canaux = (chaine.stereo || [a]).map(canal => Float32Array.from(canal, x => x * R.volume));
     sortie.port.postMessage(canaux, canaux.map(canal => canal.buffer));
   }
@@ -136,7 +152,7 @@ async function demarrer(type, usb = null, objet = null) {
     else erreur(cle ? `✗ La clé n'a pas pu être ouverte : ${e.message}` : e.message);
     return;
   }
-  chaine = new Chaine(R.taux); chaine.regler(R.mode, largeur());
+  chaine = new Chaine(R.taux); chaine.regler(demodulation(R.mode), largeur());
   fft = new FFT(TAILLE_FFT); moyenne = null;
   const bloc = R.taux / 20;   // 50 ms
   if (source instanceof SourceSimulation) minuterie = setInterval(() => traiterBloc(source.lire(bloc)), 50);
@@ -174,6 +190,17 @@ function accorderCentre(c) {      // les réglages de la clé passent l'un aprè
 }
 
 // ---------------------------------------------------------------- accord
+// Le VFO est placé à 10 % de la bande à droite du centre de la clé : il évite le pic de la composante continue.
+const DECALAGE_VFO = 0.1;
+/** Canal choisi (mémoire) : signal au milieu du spectre et de la chute d'eau. La clé est accordée pour que le
+ *  VFO tombe à sa place habituelle (DECALAGE_VFO), et la vue « Toute la bande » est décalée d'autant
+ *  (la bande de droite, hors réception, reste sombre) ; avec un zoom, la vue est recentrée sur le VFO. */
+function centrerSignal() {
+  const f = frequence();
+  if (!source?.centreFixe && Math.abs(R.decalage - DECALAGE_VFO * R.taux) > 1) { accorderCentre(f - R.taux * DECALAGE_VFO); R.decalage = f - R.centre; majVfo(); }
+  vue.surSignal = !source?.centreFixe;
+  if (majVue(true)) effacerChute();
+}
 function reglerFrequence(f, recentrer = true) {
   const [a, b] = source?.centreFixe   // relecture d'un fichier : centre imposé, le VFO reste dans la bande enregistrée
     ? [R.centre + R.convertisseur - R.taux * 0.46, R.centre + R.convertisseur + R.taux * 0.46]
@@ -182,16 +209,455 @@ function reglerFrequence(f, recentrer = true) {
   const mini = Math.max(0, a - R.convertisseur), maxi = b - R.convertisseur;
   f = Math.round(Math.max(mini, Math.min(maxi, f)));
   const marge = R.taux * 0.4;
-  if (recentrer && Math.abs(f - R.centre) > marge) accorderCentre(f - R.taux * 0.1);
+  if (recentrer && Math.abs(f - R.centre) > marge) accorderCentre(f - R.taux * DECALAGE_VFO);
   R.decalage = f - R.centre;
   majVfo();
 }
 function reglerMode(m) {
-  if (!MODES.includes(m)) return;
+  if (!MODES_RECEPTEUR.includes(m)) return;
   R.mode = m; $("#mode").value = m; $("#largeur").value = largeur();
-  chaine?.regler(R.mode, largeur()); majVfo();
+  chaine?.regler(demodulation(R.mode), largeur()); majVfo();
 }
 const pas = n => reglerFrequence(Math.round(frequence() / R.pas) * R.pas + n * R.pas);
+
+async function accorderReception(f, mode, taux, gain) {
+  await enAccord.catch(() => {});
+  const ancienneSource = source;
+  if (ancienneSource?.centreFixe) {
+    if (R.taux < taux || Math.abs(f - R.centre) > R.taux * 0.3) {
+      erreur("Cette relecture IQ ne couvre pas la fréquence et le débit demandés.");
+      return false;
+    }
+    reglerMode(mode);
+    reglerFrequence(f, false);
+    return true;
+  }
+  const centre = f - taux / 10;
+  const plage = ancienneSource?.plageTuner;
+  if (plage && (centre < plage[0] || centre > plage[1])) {
+    erreur("Cette fréquence est hors de la plage du tuner.");
+    return false;
+  }
+  if (ancienneSource && R.taux === taux && !R.direct && !R.convertisseur &&
+      R.centre === centre && frequence() === f && R.gain === gain) {
+    reglerMode(mode);
+    return true;
+  }
+  Object.assign(R, { centre, decalage: f - centre, taux, gain, direct: 0, convertisseur: 0 });
+  $("#taux").value = taux;
+  $("#hf").value = "0";
+  $("#conv").value = "0";
+  $("#gain-auto").checked = gain === null;
+  remplirZoom();
+  reglerMode(mode);
+  if (!ancienneSource) {
+    statut(`Réglé sur ${f / 1e6} MHz. Branchez la clé puis cliquez sur « Connecter la clé ».`);
+    return true;
+  }
+  // La source redémarre avec ses nouveaux réglages, sans repasser par la fréquence HF précédente.
+  await demarrer(ancienneSource instanceof SourceSimulation ? "sim" : "cle", ancienneSource.usb);
+  return !!source;
+}
+
+// ---------------------------------------------------------------- annonces vocales
+const boutonAnnonces = $("#b-annonces");
+const AudioAnnonces = window.AudioContext || window.webkitAudioContext;
+const voix = window.speechSynthesis;
+const prononciations = [
+  [/\bADS[ -]?B\b/gi, "a dé esse bé"],
+  [/\bFT([48])\b/gi, (_, chiffre) => `effe té ${chiffre === "8" ? "huit" : "quatre"}`],
+  [/\bCQ\b/g, "cé ku"],
+  [/\bUTC\b/g, "u té cé"],
+  [/\bVit\.(?=\s*\()/gi, "Vitesse"],
+  [/\bAlt\.(?=\s*\()/gi, "Altitude"],
+  [/\bADS[ -]?C\b/gi, "a dé esse cé"],
+  [/\bMHz\b/g, "mégahertz"],
+  [/\bkHz\b/g, "kilohertz"],
+  [/\bHz\b/g, "hertz"],
+  [/\bdB(?:FS)?\b/gi, "décibels"],
+  [/\bNM\b/g, "milles nautiques"],
+  [/\bft\b/g, "pieds"],
+  [/\bkt\b/g, "nœuds"],
+];
+let voixSiteActive = false, annoncesAuto = false, dernierAccordAnnonce, audioAnnonces, banqueAnnonces;
+const annoncesAutomatiques = () => voixSiteActive && annoncesAuto;
+let lectureAnnonce = null;
+const fileAnnonces = [];
+
+function chargerAnnonces() {
+  audioAnnonces ??= new AudioAnnonces();
+  const reprise = audioAnnonces.resume();
+  banqueAnnonces ??= Promise.all([
+    fetch("/sdr-web/annonces/fr-adsb-metrique.json").then(rep => {
+      if (!rep.ok) throw new Error("Index audio indisponible");
+      return rep.json();
+    }),
+    fetch("/sdr-web/annonces/fr-adsb-metrique.mp3").then(rep => {
+      if (!rep.ok) throw new Error("Voix française indisponible");
+      return rep.arrayBuffer();
+    }).then(octets => audioAnnonces.decodeAudioData(octets)),
+  ]).catch(e => { banqueAnnonces = undefined; throw e; });
+  return Promise.all([reprise, banqueAnnonces]).then(([, banque]) => banque);
+}
+
+function actualiserLectureModules() {
+  document.querySelectorAll(".lire-module").forEach(actualiserBoutonLecture);
+}
+
+function actualiserBoutonLecture(bouton) {
+  bouton.disabled = !voixSiteActive;
+  bouton.parentElement.hidden = !voixSiteActive;
+}
+
+function actualiserAnnoncesAutomatiques() {
+  const active = annoncesAutomatiques();
+  boutonAnnonces.setAttribute("aria-pressed", String(active));
+  boutonAnnonces.textContent = active ? "🔊" : "🔇";
+  boutonAnnonces.title = active ? "Couper les annonces automatiques" : "Activer les annonces automatiques";
+  if (!active) {
+    for (let i = fileAnnonces.length - 1; i >= 0; i--) {
+      if (!fileAnnonces[i].info && !fileAnnonces[i].module) fileAnnonces.splice(i, 1);
+    }
+    if (lectureAnnonce && !lectureAnnonce.info && !lectureAnnonce.module) interrompreAnnonce();
+    dernierAccordAnnonce = undefined;
+    lancerAnnonce();
+    return;
+  }
+  // Sur une nouvelle page, le navigateur peut attendre un premier geste avant de jouer un son.
+  if (AudioAnnonces) {
+    try {
+      chargerAnnonces().then(() => lancerAnnonce()).catch(erreurAnnonces);
+    } catch (e) { erreurAnnonces(e); }
+  }
+}
+
+function reglerSynthese(active) {
+  voixSiteActive = active;
+  boutonAnnonces.hidden = !active;
+  actualiserLectureModules();
+  for (const module of actifs.values()) module.actualiserVoix?.(active);
+  if (!active) {
+    annoncesAuto = false;
+    fileAnnonces.length = 0;
+    interrompreAnnonce();
+  }
+  actualiserAnnoncesAutomatiques();
+}
+
+function erreurAnnonces(e) {
+  if (!annoncesAutomatiques()) return;
+  banqueAnnonces = undefined;
+  for (let i = fileAnnonces.length - 1; i >= 0; i--) {
+    if (fileAnnonces[i].type !== "donnees") fileAnnonces.splice(i, 1);
+  }
+  if (lectureAnnonce?.type === "accord" || lectureAnnonce?.type === "module") interrompreAnnonce();
+  dernierAccordAnnonce = undefined;
+  lancerAnnonce();
+  erreur(`Annonces vocales indisponibles : ${e.message}`);
+}
+
+boutonAnnonces.disabled = !AudioAnnonces;
+boutonAnnonces.onclick = () => {
+  if (!voixSiteActive) return;
+  annoncesAuto = !annoncesAuto;
+  actualiserAnnoncesAutomatiques();
+};
+document.addEventListener("synthese-vocale", e => reglerSynthese(e.detail));
+
+function interrompreAnnonce() {
+  const lecture = lectureAnnonce;
+  lectureAnnonce = null;
+  if (lecture) lecture.arreter?.();
+}
+
+async function lancerAnnonce() {
+  if (!voixSiteActive || lectureAnnonce || (!fileAnnonces.length && (!annoncesAutomatiques() || !banqueAnnonces))) return;
+  const lecture = fileAnnonces.shift() || { type: "accord" };
+  if (lecture.type === "accord" && dernierAccordAnnonce === `${Math.round(frequence())}:${R.mode}`) return;
+  lectureAnnonce = lecture;
+  const suite = () => {
+    if (lectureAnnonce !== lecture) return;
+    lectureAnnonce = null;
+    lancerAnnonce();
+  };
+  try {
+    if (lecture.type === "donnees") {
+      await lireTexteModule(lecture, suite);
+      return;
+    }
+    const [index, audio] = await banqueAnnonces;
+    if (lectureAnnonce !== lecture) return;
+    let cles = lecture.cles;
+    if (lecture.type === "accord") {
+      const f = Math.round(frequence());
+      cles = [...String(f), R.mode];
+      dernierAccordAnnonce = `${f}:${R.mode}`;
+    }
+    let debut = audioAnnonces.currentTime + .02;
+    const sources = cles.filter(cle => Object.hasOwn(index, cle)).map(cle => {
+      const [position, duree] = index[cle];
+      const source = audioAnnonces.createBufferSource();
+      source.buffer = audio;
+      source.connect(audioAnnonces.destination);
+      source.start(debut, position, duree);
+      debut += duree;
+      return source;
+    });
+    lecture.arreter = () => sources.forEach(source => source.stop());
+    if (sources.length) sources.at(-1).onended = suite;
+    else suite();
+  } catch (e) {
+    if (lectureAnnonce !== lecture) return;
+    if (lecture.type === "donnees") {
+      if (lecture.info) lecture.info.textContent = "Lecture vocale momentanément indisponible.";
+      suite();
+    } else if (lecture.module) suite();
+    else erreurAnnonces(e);
+  }
+}
+
+function annoncerAccord() {
+  if (dernierAccordAnnonce === `${Math.round(frequence())}:${R.mode}`) return;
+  if (lectureAnnonce?.type === "accord" && lectureAnnonce.arreter) interrompreAnnonce();
+  lancerAnnonce();
+}
+
+function ajouterAnnonce(lecture) {
+  fileAnnonces.push(lecture);
+  if (lectureAnnonce?.type === "accord") {
+    dernierAccordAnnonce = undefined;
+    interrompreAnnonce();
+  }
+  lancerAnnonce();
+}
+
+function annoncerModule(nom, etat) {
+  if (banqueAnnonces) ajouterAnnonce({ type: "module", cles: ["module", nom, etat] });
+}
+
+function mesuresVocalesAvion(avion) {
+  return {
+    identifiant: (avion.indicatif || avion.icao).toUpperCase().replace(/[^A-Z0-9]/g, ""),
+    altitude: Number.isFinite(avion.altitude) ? Math.round(avion.altitude * 0.3048) : null,
+    vitesse: Number.isFinite(avion.vitesse) ? Math.round(avion.vitesse * 1.852) : null,
+  };
+}
+
+function texteVocalAvion(avion) {
+  const { identifiant, altitude, vitesse } = mesuresVocalesAvion(avion);
+  return [
+    `${avion.indicatif ? "Vol" : "Code de l’avion"} : ${epelerMessageRadio(identifiant)}`,
+    altitude === null ? "" : `Altitude : ${altitude} mètres`,
+    vitesse === null ? "" : `Vitesse : ${vitesse} kilomètres par heure`,
+  ];
+}
+
+function annoncerAvion(module, avion) {
+  if (!voixSiteActive || !banqueAnnonces) return;
+  const { identifiant, altitude, vitesse } = mesuresVocalesAvion(avion);
+  const cles = ["avion", ...Array.from(identifiant, caractere => /[A-Z]/.test(caractere) ? `lettre-${caractere}` : caractere)];
+  if (altitude !== null) {
+    cles.push("altitude", ...(altitude < 0 ? ["moins"] : []), ...String(Math.abs(altitude)), "metres");
+  }
+  if (vitesse !== null) cles.push("vitesse", ...String(vitesse), "kilometres-heure");
+  ajouterAnnonce({ type: "trafic", cles, module });
+}
+
+function arreterAnnoncesModule(module) {
+  for (let i = fileAnnonces.length - 1; i >= 0; i--) {
+    if (fileAnnonces[i].module === module) fileAnnonces.splice(i, 1);
+  }
+  if (lectureAnnonce?.module === module) {
+    interrompreAnnonce();
+    lancerAnnonce();
+  }
+}
+
+function voixFrancaiseLocale() {
+  const francaises = voix?.getVoices().filter(v => v.localService && /^fr(?:[-_]|$)/i.test(v.lang)) || [];
+  return francaises.find(v => v.lang.toLowerCase() === "fr-fr") || francaises[0];
+}
+
+const alphabetOtan = [
+  "Alfa", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India",
+  "Juliett", "Kilo", "Lima", "Mike", "November", "Oscar", "Papa", "Quebec", "Romeo",
+  "Sierra", "Tango", "Uniform", "Victor", "Whiskey", "X-ray", "Yankee", "Zulu",
+];
+const chiffresParles = ["zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf"];
+const signesParles = { "+": "plus", "-": "moins", "/": "barre oblique" };
+
+function epelerMessageRadio(message) {
+  return message.toUpperCase().trim().split(/\s+/).map(mot => {
+    if (mot === "73") return "soixante-treize";
+    if (mot === "RR73") return "Romeo Romeo soixante-treize";
+    return [...mot].map(caractere => {
+      if (/[A-Z]/.test(caractere)) return alphabetOtan[caractere.charCodeAt(0) - 65];
+      if (/\d/.test(caractere)) return chiffresParles[Number(caractere)];
+      return signesParles[caractere] ?? caractere;
+    }).join(" ");
+  }).join(", ");
+}
+
+function texteJournalVocal(journal) {
+  if (journal.dataset.voixCw === "otan") return epelerMessageRadio(journal.innerText);
+  const lignesFt = journal.querySelectorAll("[data-message-ft]");
+  if (lignesFt.length) {
+    return Array.from(lignesFt, ligne =>
+      `${ligne.dataset.enteteFt}. ${epelerMessageRadio(ligne.dataset.messageFt)}`,
+    ).join(". ");
+  }
+  return journal.innerText.split(/\n+/).map(ligne => ligne.trim()).filter(Boolean).join(". ");
+}
+
+function texteVisibleModule(panneau) {
+  const textes = new Set();
+  const dialogue = panneau.closest("dialog");
+  const selecteur = 'h1, h2, h3, h4, p, li, dt, dd, label, [role="status"], [role="log"], .petit, output, tbody tr, pre, canvas[title]';
+  const avionChoisi = panneau.dataset.voixAvion === "selection" ? panneau.querySelector("tbody tr.choisi") : null;
+  const elements = avionChoisi ? [avionChoisi] : panneau.querySelectorAll(selecteur);
+  for (const elt of elements) {
+    if (elt.closest("dialog") !== dialogue || elt.closest(".voix-module, .voix-ignorer") || !elt.getClientRects().length) continue;
+    if (panneau.contains(elt.parentElement.closest(selecteur))) continue;
+    let texte = elt.dataset.voixTexte ?? elt.innerText ?? "";
+    if (elt.matches('[role="log"]')) texte = texteJournalVocal(elt);
+    if (elt.matches("canvas")) texte = elt.title;
+    if (elt.matches("tr")) {
+      const entetes = elt.closest("table").tHead?.rows[0]?.cells;
+      texte = Array.from(elt.cells, (cellule, i) => {
+        if (cellule.dataset.voixTexte !== undefined) return cellule.dataset.voixTexte;
+        const valeur = cellule.innerText.trim();
+        const entete = entetes?.[i];
+        if (entete?.classList.contains("voix-ignorer")) return "";
+        const nom = entete?.innerText.trim();
+        return nom && valeur ? `${nom} : ${valeur}` : valeur;
+      }).filter(Boolean).join(", ");
+    }
+    if (elt.matches("label")) {
+      const champ = elt.control;
+      if (champ?.matches("input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=password])")) {
+        texte += ` ${champ.value}`;
+      } else if (champ?.matches("select")) {
+        texte += ` ${champ.selectedOptions[0]?.textContent || ""}`;
+      }
+    }
+    const valeur = texte.replace(/\s+/g, " ").trim();
+    if (valeur) textes.add(valeur);
+  }
+  return [...textes].join(". ");
+}
+
+async function lireTexteModule(lecture, suite) {
+  const dialogue = lecture.panneau.closest("dialog");
+  if (!lecture.panneau.isConnected || (dialogue && !dialogue.open)) { suite(); return; }
+  const donnees = texteVisibleModule(lecture.panneau) || "Aucune donnée à lire pour le moment.";
+  const texte = prononciations.reduce((phrase, [mot, francais]) => phrase.replace(mot, francais), donnees);
+  // Les longues listes sont lues en plusieurs annonces courtes.
+  const morceaux = texte.match(/.{1,200}(?:\s|$)|.{1,200}/gu) || [];
+  if (lecture.reprise) {
+    const requete = new AbortController();
+    let source;
+    lecture.arreter = () => {
+      requete.abort();
+      source?.stop();
+    };
+    await lecture.reprise;
+    for (const morceau of morceaux) {
+      if (lectureAnnonce !== lecture) return;
+      const rep = await fetch("/sdr-web/voix-module", {
+        method: "POST", headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: morceau.trim(), signal: requete.signal,
+      });
+      if (!rep.ok) throw new Error("Voix indisponible");
+      const son = await audioAnnonces.decodeAudioData(await rep.arrayBuffer());
+      if (lectureAnnonce !== lecture) return;
+      await new Promise(fin => {
+        source = audioAnnonces.createBufferSource();
+        source.buffer = son;
+        source.connect(audioAnnonces.destination);
+        source.onended = fin;
+        source.start();
+      });
+      source = null;
+    }
+    suite();
+    return;
+  }
+  let position = 0;
+  const lireSuite = () => {
+    if (lectureAnnonce !== lecture) return;
+    const morceau = morceaux[position++];
+    if (!morceau) { suite(); return; }
+    const annonce = new SpeechSynthesisUtterance(morceau);
+    annonce.voice = lecture.selection;
+    annonce.lang = lecture.selection.lang;
+    annonce.onend = lireSuite;
+    annonce.onerror = suite;
+    voix.speak(annonce);
+  };
+  lecture.arreter = () => voix.cancel();
+  lireSuite();
+}
+
+function annoncerDonnees(panneau, info) {
+  const manuel = !!info;
+  if (!voixSiteActive || (!manuel && !annoncesAutomatiques())) return;
+  if (manuel && lectureAnnonce?.type === "donnees" && lectureAnnonce.panneau === panneau) {
+    interrompreAnnonce();
+    lancerAnnonce();
+    return;
+  }
+  const selection = window.SpeechSynthesisUtterance && voixFrancaiseLocale();
+  const lecture = { type: "donnees", panneau, info, selection };
+  if (!selection) {
+    if (!manuel) return;
+    if (!AudioAnnonces) {
+      info.textContent = "Ce navigateur ne permet pas la lecture audio.";
+      return;
+    }
+    try {
+      audioAnnonces ??= new AudioAnnonces();
+      lecture.reprise = audioAnnonces.resume();
+      lecture.reprise.catch(() => {}); // L’erreur est affichée quand la lecture commence.
+    } catch (e) {
+      info.textContent = "La lecture audio est indisponible.";
+      return;
+    }
+  }
+  if (manuel) {
+    if (lectureAnnonce?.type !== "module") interrompreAnnonce();
+    fileAnnonces.unshift(lecture);
+    lancerAnnonce();
+  } else ajouterAnnonce(lecture);
+}
+
+function boutonLectureModule(panneau) {
+  const actions = document.createElement("span");
+  actions.className = "voix-module";
+  const bouton = document.createElement("button");
+  bouton.type = "button";
+  bouton.className = "lire-module";
+  bouton.textContent = "🔊";
+  bouton.setAttribute("aria-label", "Lire le contenu en français");
+  bouton.title = "Lire ou arrêter la lecture en français";
+  const info = document.createElement("span");
+  info.setAttribute("role", "status");
+  bouton.onclick = () => {
+    info.textContent = "";
+    annoncerDonnees(panneau, info);
+  };
+  if (panneau.tagName === "DIALOG") panneau.addEventListener("close", () => {
+    for (let i = fileAnnonces.length - 1; i >= 0; i--) {
+      if (fileAnnonces[i].panneau === panneau) fileAnnonces.splice(i, 1);
+    }
+    if (lectureAnnonce?.panneau === panneau) {
+      interrompreAnnonce();
+      lancerAnnonce();
+    }
+  });
+  actions.append(bouton, info);
+  actualiserBoutonLecture(bouton);
+  return actions;
+}
 
 // ---------------------------------------------------------------- interface : afficheur
 function majVfo() {
@@ -207,6 +673,7 @@ function majVfo() {
     if (i === 0 || i === 3 || i === 6) { const p = document.createElement("i"); p.textContent = "."; chiffres.append(p); }
   });
   document.title = `${(f / 1e6).toFixed(4)} MHz ${R.mode} · SDR Web`;
+  if (annoncesAutomatiques()) annoncerAccord();
   publier("vfo", f, R.mode);
 }
 $("#chiffres").addEventListener("wheel", e => {
@@ -263,7 +730,7 @@ $("#chiffres").addEventListener("click", () => ouvrirSaisie());
 function remplir(sel, valeurs, texte, actuelle) {
   sel.replaceChildren(...valeurs.map(v => { const o = new Option(texte(v), v); o.selected = v === actuelle; return o; }));
 }
-remplir($("#mode"), MODES, m => m, R.mode);
+remplir($("#mode"), MODES_RECEPTEUR, m => m, R.mode);
 remplir($("#pas"), PAS, p => p >= 1e6 ? `${p / 1e6} MHz` : p >= 1000 ? `${p / 1000} kHz` : `${p} Hz`, R.pas);
 remplir($("#taux"), TAUX, t => `${(t / 1e6).toFixed(3)} MS/s`, R.taux);
 $("#mode").onchange = e => reglerMode(e.target.value);
@@ -272,7 +739,7 @@ $("#taux").onchange = async e => {
   if (source?.centreFixe) { e.target.value = R.taux; statut("Le taux est celui de l'enregistrement pendant la relecture."); return; }
   R.taux = Number(e.target.value); remplirZoom(); if (source) await demarrer(source instanceof SourceSimulation ? "sim" : "cle", source.usb); };
 $("#largeur").value = largeur();
-$("#largeur").onchange = e => { R.largeurs[R.mode] = Number(e.target.value); chaine?.regler(R.mode, largeur()); };
+$("#largeur").onchange = e => { R.largeurs[R.mode] = Number(e.target.value); chaine?.regler(demodulation(R.mode), largeur()); };
 // Entrée HF : échantillonnage direct (branche Q de la Blog V3) ; décalage d'un convertisseur HF
 $("#hf").value = String(R.direct);
 $("#hf").onchange = e => {
@@ -290,7 +757,7 @@ $("#hf").onchange = e => {
 $("#conv").value = R.convertisseur / 1e6;
 $("#conv").onchange = e => { R.convertisseur = Math.round((Number(e.target.value) || 0) * 1e6); sauver(); accorderCentre(R.centre); };
 $("#ppm").value = R.ppm;
-$("#ppm").onchange = e => { R.ppm = Number(e.target.value) || 0; if (source?.reglerPpm) enAccord = enAccord.then(() => source.reglerPpm(R.ppm)); };
+$("#ppm").onchange = e => { R.ppm = Number(e.target.value) || 0; sauver(); if (source?.reglerPpm) enAccord = enAccord.then(() => source.reglerPpm(R.ppm)); };
 $("#agc").checked = R.agc; $("#agc").onchange = e => { R.agc = e.target.checked; };
 $("#squelch").value = R.squelch; $("#squelch").oninput = e => { R.squelch = Number(e.target.value); $("#squelch-val").textContent = R.squelch <= -120 ? "ouvert" : `${R.squelch} dBFS`; };
 $("#squelch").oninput({ target: $("#squelch") });
@@ -302,7 +769,7 @@ function remplirZoom() {     // largeurs plus petites que la bande reçue seulem
   remplir($("#zoom"), z, v => v === 0 ? "Toute la bande" : v >= 1e6 ? `${v / 1e6} MHz` : `${v / 1e3} kHz`, R.zoom);
 }
 remplirZoom();
-$("#zoom").onchange = e => { R.zoom = Number(e.target.value); majVue(true); effacerChute(); moyenne = null; };
+$("#zoom").onchange = e => { R.zoom = Number(e.target.value); vue.surSignal = false; majVue(true); effacerChute(); moyenne = null; };
 $("#gain-auto").checked = R.gain === null;
 function majGain() {
   const auto = $("#gain-auto").checked, g = source?.gains?.() || [];
@@ -317,12 +784,24 @@ const appliquerGain = () => {
   if (source?.reglerGain) enAccord = enAccord.then(() => source.reglerGain(R.gain)).catch(e => erreur(e.message));
 };
 $("#gain-auto").onchange = appliquerGain; $("#gain").oninput = appliquerGain;
+/** Niveaux visés pour le spectre et la chute d'eau : bas sous le plancher de bruit, haut au-dessus du plus fort signal. */
+function cibleEchelle() {
+  const t = [...dernierSpectre].sort((a, b) => a - b);
+  const min = Math.round(t[Math.floor(t.length * 0.2)] - 8);
+  return [min, Math.round(Math.max(t[Math.floor(t.length * 0.999)] + 5, min + 30))];
+}
 function echelleAuto() {
   if (!dernierSpectre) return;
-  const t = [...dernierSpectre].sort((a, b) => a - b);
-  R.min = Math.round(t[Math.floor(t.length * 0.2)] - 8); R.max = Math.round(Math.max(t[Math.floor(t.length * 0.999)] + 5, R.min + 30));
+  [R.min, R.max] = cibleEchelle();
 }
-$("#echelle").onclick = echelleAuto;
+// Échelle automatique en continu : chaque seconde, les niveaux suivent ce que reçoit la clé (changement de
+// fréquence, de gain, signal qui apparaît). Écart de moins de 3 dB ignoré, et la moitié du chemin à chaque
+// pas, pour que les couleurs de la chute d'eau ne sautent pas.
+setInterval(() => {
+  if (!source || !dernierSpectre) return;
+  const [min, max] = cibleEchelle(), suivre = (v, c) => Math.abs(c - v) < 3 ? v : Math.round(v + (c - v) / 2);
+  R.min = suivre(R.min, min); R.max = Math.max(suivre(R.max, max), R.min + 30);
+}, 1000);
 
 // Saturation affichée sous le gain (rouge au-delà de 0,05 %), mise à jour deux fois par seconde.
 function majSaturation() {
@@ -372,6 +851,21 @@ async function ajusterGain() {
 $("#gain-ajuster").onclick = ajusterGain;
 $("#b-cle").onclick = () => demarrer("cle");
 $("#b-arret").onclick = () => arreter();
+
+// Plein écran (utile sur tablette, dans l'appli Android SDR Web) : masque les barres du navigateur et du système.
+{
+  const b = $("#b-plein"), racine = document.documentElement;
+  if (document.fullscreenEnabled && racine.requestFullscreen) {
+    b.hidden = false;
+    b.onclick = () => (document.fullscreenElement ? document.exitFullscreen() : racine.requestFullscreen({ navigationUI: "hide" })).catch(() => {});
+    document.addEventListener("fullscreenchange", () => {
+      const plein = !!document.fullscreenElement;
+      b.setAttribute("aria-label", plein ? "Quitter le plein écran" : "Plein écran");
+      b.title = plein ? "Quitter le plein écran (Échap)" : "Plein écran : masque les barres du navigateur et du système (Échap pour sortir)";
+      b.setAttribute("aria-pressed", plein);
+    });
+  }
+}
 addEventListener("keydown", e => {
   if (e.defaultPrevented || e.target.closest("input, select, textarea, dialog")) return;
   if (/^[0-9.,]$/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) { e.preventDefault(); ouvrirSaisie(e.key === "," ? "." : e.key); return; }
@@ -406,16 +900,11 @@ function effacerSpectre() {
 function effacerChute() { xw.clearRect(0, 0, cw.width, cw.height); }
 
 const separateur = document.createElement("div");
-separateur.tabIndex = 0;
-separateur.setAttribute("role", "separator");
-separateur.setAttribute("aria-orientation", "horizontal");
-separateur.setAttribute("aria-label", "Hauteur du spectre et de la chute d’eau");
-separateur.setAttribute("aria-valuemin", "10");
-separateur.setAttribute("aria-valuemax", "90");
 Object.assign(separateur.style, {
-  cursor: "ns-resize", touchAction: "none",
   background: "linear-gradient(to bottom, #101a2b 3px, #48a6bb 3px 5px, #101a2b 5px)",
 });
+separateur.setAttribute("aria-hidden", "true");
+separateur.removeAttribute("role"); separateur.removeAttribute("tabindex");
 
 const ecran = cs.parentElement;
 // La taille des bitmaps ne doit pas déterminer la hauteur de la grille.
@@ -425,41 +914,22 @@ cs.after(separateur);
 for (const canvas of [cs, cw]) {
   Object.assign(canvas.style, { minWidth: "0", minHeight: "0", contain: "size" });
 }
-function repartirGraphiques(pourcentage) {
-  const partSpectre = Math.max(10, Math.min(90, pourcentage));
-  ecran.style.gridTemplateRows = `calc((100% - ${hauteurSeparateur}px) * ${partSpectre / 100}) ${hauteurSeparateur}px minmax(0, 1fr)`;
-  separateur.setAttribute("aria-valuenow", String(Math.round(partSpectre)));
+// Spectre et chute d'eau à parts égales (50/50), sans réglage.
+ecran.style.gridTemplateRows = `minmax(0, 1fr) ${hauteurSeparateur}px minmax(0, 1fr)`;
+// Hauteur du récepteur : son bas s'arrête au bas de la colonne des réglages (dernier réglage, « Moyenne ») ; la colonne des modules peut être plus longue sans l'agrandir. Sur petit écran (colonnes
+// empilées), hauteur fixe.
+const empile = matchMedia("(max-width: 1080px)"), colReglages = ecran.previousElementSibling;
+function calerEcran() {
+  ecran.style.alignSelf = "start";
+  ecran.style.minHeight = "0";
+  if (empile.matches) { ecran.style.height = "440px"; return; }
+  const h = Math.round(colReglages.lastElementChild.getBoundingClientRect().bottom - ecran.getBoundingClientRect().top);
+  ecran.style.height = `${Math.max(320, h)}px`;
 }
-repartirGraphiques(50);
-
-let glissement;
-separateur.addEventListener("pointerdown", e => {
-  if (e.button !== 0 || glissement) return;
-  e.preventDefault();
-  separateur.focus({ preventScroll: true });
-  separateur.setPointerCapture(e.pointerId);
-  glissement = {
-    id: e.pointerId,
-    decalage: e.clientY - separateur.getBoundingClientRect().top,
-  };
-});
-addEventListener("pointermove", e => {
-  if (glissement?.id !== e.pointerId) return;
-  const hauteurGraphiques = Math.max(1, ecran.clientHeight - hauteurSeparateur);
-  const y = e.clientY - ecran.getBoundingClientRect().top - glissement.decalage;
-  repartirGraphiques(100 * y / hauteurGraphiques);
-});
-for (const evenement of ["pointerup", "pointercancel", "lostpointercapture"]) {
-  addEventListener(evenement, e => {
-    if (glissement?.id === e.pointerId) glissement = undefined;
-  });
-}
-separateur.addEventListener("keydown", e => {
-  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
-  e.preventDefault();
-  const part = Number(separateur.getAttribute("aria-valuenow"));
-  repartirGraphiques(part + (e.key === "ArrowUp" ? -5 : 5));
-});
+calerEcran();
+new ResizeObserver(calerEcran).observe(colReglages);
+empile.addEventListener("change", calerEcran);
+addEventListener("resize", calerEcran);
 const LUT = (() => {   // palette froide → chaude
   const pts = [[0, [8, 10, 30]], [0.3, [20, 60, 160]], [0.55, [0, 200, 230]], [0.75, [250, 220, 60]], [1, [255, 60, 40]]];
   const t = new Uint8ClampedArray(256 * 3);
@@ -513,7 +983,7 @@ function dessiner() {
   xs.strokeStyle = "#4fc3f7"; xs.lineWidth = 1.2 * r; xs.beginPath();
   const ligne = new Float32Array(W), caseDe = f => Math.floor((f / R.taux + 0.5) * n);
   for (let x = 0; x < W; x++) {
-    const a = Math.max(0, caseDe(vue.a + x / W * l)), b = Math.min(n, Math.max(a + 1, caseDe(vue.a + (x + 1) / W * l))); let m = -200;
+    const a0 = caseDe(vue.a + x / W * l), a = Math.max(0, a0), b = a0 >= n ? a : Math.min(n, Math.max(a + 1, caseDe(vue.a + (x + 1) / W * l))); let m = -200;
     for (let k = a; k < b; k++) if (s[k] > m) m = s[k];
     ligne[x] = m;
     const y = H - (m - R.min) / (R.max - R.min) * H;
@@ -542,14 +1012,29 @@ for (const c of [cs, cw]) {
 
 // ---------------------------------------------------------------- modules
 const actifs = new Map();
+const sonCoupe = new Set();      // modules qui coupent le son du récepteur
 const contexte = module => ({
   abonner(sujet, f) { f.module = module; abonnes[sujet].add(f); module._abos.push([sujet, f]); },
-  frequence, mode: () => R.mode, reglerFrequence, reglerMode,
+  frequence, mode: () => R.mode, reglerFrequence, reglerMode, centrerSignal,
+  boutonLectureModule: module.constructor.lectureVocale === false ? undefined : boutonLectureModule,
+  accorderReception,
+  voixActive: () => voixSiteActive,
+  preparerAnnonces: chargerAnnonces,
+  annoncerAvion: avion => annoncerAvion(module, avion),
+  texteVocalAvion,
+  arreterAnnonces: () => arreterAnnoncesModule(module),
   /** Canal affiché à côté de la fréquence (ex. « CH 03/12 · Appel FM 2 m ») ; null l'efface. */
-  afficherCanal(texte) { const c = $("#canal"); c.textContent = texte || ""; c.hidden = !texte; },
+  afficherCanal(texte) { const c = $("#canal"); c.textContent = c.title = texte || ""; c.hidden = !texte; },
   taux: () => R.taux,
   gains: () => source?.gains?.() || [],
   gain: () => R.gain,         // dB, ou null en gain automatique du tuner
+  ppm: () => R.ppm,           // correction de fréquence de la clé (ppm entiers)
+  /** Coupe (oui) ou rétablit le son du récepteur ; coupé tant qu'un module le demande. */
+  couperSon(oui) { if (oui) sonCoupe.add(module); else sonCoupe.delete(module); },
+  reglerPpm(v) {
+    R.ppm = Math.max(-200, Math.min(200, Math.round(v))); $("#ppm").value = R.ppm; sauver();
+    if (source?.reglerPpm) enAccord = enAccord.then(() => source.reglerPpm(R.ppm)).catch(e => erreur(e.message));
+  },
   reglerGain(g) {             // g en dB, ou null pour le gain automatique
     const liste = source?.gains?.() || [];
     if (g !== null && !liste.length) return;
@@ -575,43 +1060,128 @@ const contexte = module => ({
   },
   source: () => source,
   arreterSource: () => arreter(),
+  /** Un autre module actif (ou null), et l'activation d'un module par son nom (renvoie le module). */
+  module: nom => actifs.get(nom) ?? null,
+  activerModule: nom => { activerModule(nom); return actifs.get(nom) ?? null; },
   lire(cle, defaut) { try { return JSON.parse(localStorage.getItem(`sdr-web/${module.nom}/${cle}`)) ?? defaut; } catch { return defaut; } },
   ecrire(cle, v) { localStorage.setItem(`sdr-web/${module.nom}/${cle}`, JSON.stringify(v)); },
 });
+let restauration = false;   // modules remis au chargement de la page : le mode retenu est gardé
 function activerModule(nom) {
   const Classe = MODULES.find(m => m.nom === nom); if (!Classe || actifs.has(nom)) return;
   const m = new Classe(); m.nom = nom; m._abos = []; m.ctx = contexte(m);
+  let panneau;
   try {
     m.demarrer?.();
-    const panneau = m.creerPanneau?.();
+    panneau = m.creerPanneau?.();
     if (panneau) {
       const boite = document.createElement("section"); boite.className = "panneau-module";
       const h = document.createElement("h3"); h.textContent = nom;
       const x = document.createElement("button"); x.type = "button"; x.textContent = "×"; x.title = "Retirer le module"; x.onclick = () => retirerModule(nom);
-      h.append(x); boite.append(h, panneau); $("#panneaux").append(boite); m._boite = boite;
+      const actions = document.createElement("span"); actions.className = "module-actions";
+      const lecture = m.ctx.boutonLectureModule?.(panneau);
+      if (lecture) actions.append(lecture);
+      // Agrandir : icône dans l'en-tête, à côté de la croix ; le bouton du module (caché par le CSS) fait le travail.
+      const agrandirModule = panneau.querySelector(".cw-agrandir, .capteurs-agrandir");
+      if (agrandirModule) {
+        const g = document.createElement("button"); g.type = "button"; g.className = "module-agrandir";
+        g.title = "Agrandir dans une fenêtre"; g.setAttribute("aria-label", `Agrandir ${nom} dans une fenêtre`); g.setAttribute("aria-haspopup", "dialog");
+        g.innerHTML = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2 9 7M2 14l5-5"/></svg>';
+        g.onclick = () => agrandirModule.click();
+        actions.append(g);
+      }
+      actions.append(x);
+      h.append(actions); boite.append(h, panneau); $("#panneaux").append(boite); m._boite = boite;
+      rendreDeplacable(boite, h);
     }
     actifs.set(nom, m);
-  } catch (e) { console.error(e); erreur(`Le module « ${nom} » n'a pas pu démarrer : ${e.message}`); for (const [s, f] of m._abos) abonnes[s].delete(f); }
+  } catch (e) { console.error(e); erreur(`Le module « ${nom} » n'a pas pu démarrer : ${e.message}`); for (const [s, f] of m._abos) abonnes[s].delete(f); sonCoupe.delete(m); }
   R.modules = [...actifs.keys()]; listeModules();
+  if (annoncesAutomatiques() && actifs.has(nom)) {
+    annoncerModule(nom, "active");
+    if (panneau) annoncerDonnees(panneau);
+  }
+}
+// Ordre des modules : on attrape la barre de titre et on glisse vers le haut ou le bas (souris, stylet, doigt) ;
+// au clavier, Alt + ↑ / ↓ depuis un bouton de la barre. L'ordre est retenu (R.modules).
+function ordreModulesDepuisPage() {
+  const ordre = [...$("#panneaux").children].map(b => [...actifs].find(([, m]) => m._boite === b)?.[0]).filter(Boolean);
+  for (const nom of actifs.keys()) if (!ordre.includes(nom)) ordre.push(nom);   // modules sans panneau
+  const copie = new Map(actifs); actifs.clear();
+  for (const nom of ordre) actifs.set(nom, copie.get(nom));
+  R.modules = [...actifs.keys()]; sauver();
+}
+function rendreDeplacable(boite, h) {
+  h.title = "Glisser pour déplacer le module (Alt + ↑ / ↓ au clavier)";
+  let glisse = null;
+  h.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || e.target.closest("button, input, select, a")) return;
+    glisse = { id: e.pointerId, y0: e.clientY, parti: false };
+    // suivi sur toute la page : déplacer le panneau dans la page ferait perdre setPointerCapture
+    addEventListener("pointermove", deplacer); addEventListener("pointerup", finir); addEventListener("pointercancel", finir);
+  });
+  const deplacer = e => {
+    if (!glisse || e.pointerId !== glisse.id) return;
+    if (!glisse.parti) {
+      if (Math.abs(e.clientY - glisse.y0) < 5) return;
+      glisse.parti = true; boite.classList.add("deplace"); document.body.classList.add("deplace-module");
+    }
+    e.preventDefault();
+    const col = $("#panneaux"), autres = [...col.children].filter(b => b !== boite);
+    const avant = autres.find(b => { const r = b.getBoundingClientRect(); return e.clientY < r.top + r.height / 2; }) ?? null;
+    if (boite.nextElementSibling !== avant || (avant === null && col.lastElementChild !== boite)) col.insertBefore(boite, avant);
+    // page qui défile près des bords de la fenêtre
+    if (e.clientY < 60) scrollBy(0, -12); else if (e.clientY > innerHeight - 60) scrollBy(0, 12);
+  };
+  const finir = e => {
+    if (!glisse || e.pointerId !== glisse.id) return;
+    const parti = glisse.parti; glisse = null;
+    removeEventListener("pointermove", deplacer); removeEventListener("pointerup", finir); removeEventListener("pointercancel", finir);
+    boite.classList.remove("deplace"); document.body.classList.remove("deplace-module");
+    if (parti) ordreModulesDepuisPage();
+  };
+  h.addEventListener("keydown", e => {
+    if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+    e.preventDefault();
+    const voisin = e.key === "ArrowUp" ? boite.previousElementSibling : boite.nextElementSibling;
+    if (!voisin) return;
+    const focus = document.activeElement;
+    if (e.key === "ArrowUp") voisin.before(boite); else voisin.after(boite);
+    focus?.focus({ preventScroll: true }); boite.scrollIntoView({ block: "nearest" });
+    ordreModulesDepuisPage();
+  });
 }
 function retirerModule(nom) {
   const m = actifs.get(nom); if (!m) return;
   for (const [s, f] of m._abos) abonnes[s].delete(f);
   try { m.arreter?.(); } catch (e) { console.error(e); }
+  sonCoupe.delete(m);
+  if (lectureAnnonce?.type === "donnees" && m._boite?.contains(lectureAnnonce.panneau)) interrompreAnnonce();
   m._boite?.remove(); actifs.delete(nom);
   R.modules = [...actifs.keys()]; listeModules();
+  if (annoncesAutomatiques()) annoncerModule(nom, "ferme");
 }
+// La liste est mise à jour sur place (jamais remplacée) : elle garde le focus, et le navigateur ne défile pas.
 function listeModules() {
-  const choix = document.createElement("select"); choix.id = "choix-module"; choix.setAttribute("aria-label", "Ajouter ou retirer un module");
-  const titre = new Option(actifs.size ? `${actifs.size} module${actifs.size > 1 ? "s" : ""} actif${actifs.size > 1 ? "s" : ""} — ajouter…` : "Ajouter un module…", "");
-  titre.disabled = true; titre.selected = true; choix.add(titre);
-  for (const M of MODULES) {
-    const o = new Option(`${actifs.has(M.nom) ? "✓ " : "\u2003"}${M.nom}`, M.nom);
-    o.title = M.description + (actifs.has(M.nom) ? " (choisir pour le retirer)" : ""); choix.add(o);
+  let choix = $("#choix-module");
+  if (!choix) {
+    choix = document.createElement("select"); choix.id = "choix-module"; choix.setAttribute("aria-label", "Ajouter ou retirer un module");
+    const aide = document.createElement("small"); aide.textContent = "Un module coché ✓ est actif ; le choisir à nouveau le retire.";
+    choix.onchange = () => {
+      const nom = choix.value, x = scrollX, y = scrollY;   // la page reste où elle est
+      actifs.has(nom) ? retirerModule(nom) : activerModule(nom);
+      const garder = () => { if (scrollX !== x || scrollY !== y) scrollTo(x, y); };
+      garder(); requestAnimationFrame(garder);
+    };
+    $("#modules").replaceChildren(choix, aide);
   }
-  const aide = document.createElement("small"); aide.textContent = "Un module coché ✓ est actif ; le choisir à nouveau le retire.";
-  choix.onchange = () => { const nom = choix.value; actifs.has(nom) ? retirerModule(nom) : activerModule(nom); };
-  $("#modules").replaceChildren(choix, aide);
+  const titre = new Option(actifs.size ? `${actifs.size} module${actifs.size > 1 ? "s" : ""} actif${actifs.size > 1 ? "s" : ""} — ajouter…` : "Ajouter un module…", "");
+  titre.disabled = true; titre.selected = true;
+  choix.replaceChildren(titre, ...MODULES.map(M => {
+    const o = new Option(`${actifs.has(M.nom) ? "✓ " : "\u2003"}${M.nom}`, M.nom);
+    o.title = M.description + (actifs.has(M.nom) ? " (choisir pour le retirer)" : ""); return o;
+  }));
+  choix.value = "";
 }
 
 // ---------------------------------------------------------------- démarrage de la page
@@ -621,7 +1191,9 @@ if (!compatible) erreur("Ce navigateur ne gère pas WebUSB : la clé ne peut pas
 else statut("Branchez la clé puis cliquez sur « Connecter la clé ».");
 reglerMode(R.mode);
 majVfo(); majEtat(); listeModules();
-[...R.modules].forEach(activerModule);
+restauration = true; [...R.modules].forEach(activerModule); restauration = false;
+modulesRemis = true;
+if ($(".menu-voix")?.getAttribute("aria-pressed") === "true") reglerSynthese(true);
 requestAnimationFrame(dessiner);
 // Présence : toutes les 30 s, un numéro tiré au hasard à l'ouverture de la page (gardé en mémoire,
 // rien n'est stocké dans le navigateur) et si une clé est en réception. Sert seulement à compter
@@ -636,79 +1208,47 @@ presence(); setInterval(presence, 30000);
 addEventListener("pagehide", () => presence(true));
 navigator.usb?.addEventListener("disconnect", e => { if (source?.usb === e.device) { erreur("La clé a été débranchée."); source = null; majEtat(); } });
 
-// ---------------------------------------------------------------- diagnostic à envoyer (sur demande)
-// Sur clic seulement : un rapport technique (navigateur, clé, réglages, mesures de réception, lignes de
-// diagnostic des modules, commentaire) part dans l'adresse d'une requête que le serveur range dans un
-// journal à part, sans adresse IP. Ni son, ni IQ, ni trames reçues, ni position de la station.
-const VERSION_DIAG = "20261124-diag";
+// ---------------------------------------------------------------- diagnostic joint au signalement
 const arrondi = (x, n = 1) => Number.isFinite(x) ? +x.toFixed(n) : null;
-function rapportDiagnostic(commentaire, code) {
+function rapportDiagnostic() {
   const i = source?.infos?.() || {};
   const type = !source ? "aucune" : source instanceof CleRtlSdr ? "clé" : source instanceof SourceSimulation ? "simulation" : "fichier";
   let bruit = null, crete = null;
-  if (dernierSpectre) { const t = [...dernierSpectre].sort((a, b) => a - b); bruit = t[Math.floor(t.length * 0.2)]; crete = t[t.length - 1]; }
+  if (dernierSpectre) {
+    const valeurs = [...dernierSpectre].sort((a, b) => a - b);
+    bruit = valeurs[Math.floor(valeurs.length * 0.2)]; crete = valeurs.at(-1);
+  }
   const modules = {};
   for (const [nom, m] of actifs) {
-    let d = null;
-    try { d = m.diagnostic?.() ?? null; } catch (e) { d = `erreur : ${e.message}`; }
-    const lignes = [...(m._boite?.querySelectorAll(".petit, [role=status]") || [])]
-      .map(e => e.textContent.trim()).filter(Boolean).map(t => t.slice(0, 300)).slice(0, 8);
-    modules[nom] = d ? { mesures: d, lignes } : lignes;
+    try { modules[nom] = m.diagnostic?.() ?? null; }
+    catch { modules[nom] = null; }
   }
   const dr = debitRecu();
   return {
-    v: VERSION_DIAG, code, date: new Date().toISOString(),
-    navigateur: navigator.userAgent, plateforme: navigator.userAgentData?.platform ?? null, webusb: !!navigator.usb,
-    source: { type, modele: i.modele ?? null, fabricant: i.fabricant ?? null, tuner: i.tuner ?? null, couverture: i.couverture ?? null, paliers: i.gains?.length ?? null },
-    reglages: { centre: R.centre, vfo: frequence(), taux: R.taux, mode: R.mode, largeur: largeur(), gain: R.gain, ppm: R.ppm, agc: R.agc,
-      direct: R.direct, convertisseur: R.convertisseur, squelch: R.squelch },
+    v: "20261126-signalement", date: new Date().toISOString(),
+    navigateur: navigator.userAgent.slice(0, 256), plateforme: navigator.userAgentData?.platform ?? null,
+    webusb: !!navigator.usb,
+    source: { type, modele: i.modele ?? null, fabricant: i.fabricant ?? null, tuner: i.tuner ?? null,
+      couverture: i.couverture ?? null, paliers: i.gains?.length ?? null },
+    reglages: { centre: R.centre, vfo: frequence(), taux: R.taux, mode: R.mode, largeur: largeur(), gain: R.gain,
+      ppm: R.ppm, agc: R.agc, direct: R.direct, convertisseur: R.convertisseur, squelch: R.squelch },
     reception: { secondes: source && debit.debut ? Math.round((performance.now() - debit.debut) / 1000) : null,
-      debit: dr === null ? null : arrondi(100 * dr) + " %", saturation: arrondi(100 * tauxSat, 3) + " %",
+      debit: dr === null ? null : arrondi(100 * dr), saturation: arrondi(100 * tauxSat, 3),
       bruit: arrondi(bruit), crete: arrondi(crete), niveauVFO: arrondi(chaine?.niveau) },
-    statut: $("#statut").textContent.slice(0, 300), modules, commentaire: commentaire.slice(0, 500),
+    modules,
   };
 }
-const versBase64url = texte => {
-  const o = new TextEncoder().encode(texte); let b = "";
-  for (let k = 0; k < o.length; k += 0x8000) b += String.fromCharCode(...o.subarray(k, k + 0x8000));
-  return btoa(b).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-};
-function ouvrirDiagnostic() {
-  const code = Array.from(crypto.getRandomValues(new Uint8Array(4)), x => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[x % 32]).join("") +
-    "-" + Array.from(crypto.getRandomValues(new Uint8Array(2)), x => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[x % 32]).join("");
-  const d = document.createElement("dialog"); d.className = "mem-dialogue diag-dialogue";
-  d.innerHTML = `<h2>Envoyer un diagnostic</h2>
-    <p class="diag-aide">Laissez SDR Web tourner sur la fréquence qui pose problème (module ouvert), puis envoyez. Le rapport ci-dessous part tel quel :
-    navigateur, clé, réglages et mesures de réception. <strong>Ni son, ni échantillons, ni trames reçues, ni position, ni adresse IP.</strong>
-    <a href="/confidentialite.html#diagnostic" target="_blank" rel="noopener">En savoir plus</a></p>
-    <label class="diag-champ">Ce qui ne marche pas (facultatif)<textarea maxlength="500" rows="3" placeholder="Ex. : aucune trame APRS alors que j'entends les salves en NFM"></textarea></label>
-    <details><summary>Voir le rapport</summary><pre class="diag-rapport"></pre></details>
-    <p class="diag-resultat" role="status"></p>
-    <div class="scanner-boutons mem-actions"><button type="button" class="annuler">Annuler</button><button type="button" class="envoyer" style="color:#03060d;background:var(--cyan);border-color:var(--cyan)">Envoyer</button></div>`;
-  const zone = d.querySelector("textarea"), pre = d.querySelector("pre"), res = d.querySelector(".diag-resultat");
-  const envoyer = d.querySelector(".envoyer"), annuler = d.querySelector(".annuler");
-  const maj = () => { pre.textContent = JSON.stringify(rapportDiagnostic(zone.value, code), null, 1); };
-  maj(); const minut = setInterval(maj, 1000); zone.oninput = maj;
-  annuler.onclick = () => d.close();
-  d.addEventListener("close", () => { clearInterval(minut); d.remove(); });
-  envoyer.onclick = async () => {
-    const r = rapportDiagnostic(zone.value, code);
-    let t = versBase64url(JSON.stringify(r));
-    if (t.length > 7000) {                  // trop long pour l'adresse : lignes des modules raccourcies
-      for (const k in r.modules) r.modules[k] = JSON.stringify(r.modules[k]).slice(0, 400);
-      t = versBase64url(JSON.stringify(r));
+
+$("#b-signalement").addEventListener("click", () => {
+  try {
+    sessionStorage.removeItem("sdr-web:diagnostic");
+    const rapport = rapportDiagnostic();
+    const encodeur = new TextEncoder();
+    let diagnostic = JSON.stringify(rapport);
+    if (encodeur.encode(diagnostic).length > 3000) {
+      rapport.modules = Object.keys(rapport.modules);
+      diagnostic = JSON.stringify(rapport);
     }
-    envoyer.disabled = true; res.className = "diag-resultat"; res.textContent = "Envoi…";
-    try {
-      const rep = await fetch(`/sdr-web/diagnostic?d=${t}`, { cache: "no-store" });
-      if (rep.status === 429) throw new Error("trop d'envois rapprochés, réessayez dans une minute");
-      if (!rep.ok) throw new Error(`le serveur a répondu ${rep.status}`);
-      clearInterval(minut);
-      res.className = "diag-resultat ok";
-      res.innerHTML = `✓ Diagnostic envoyé. Son code : <b>${code}</b>. Indiquez-le si vous écrivez à <a href="mailto:contact@rtl-sdr.fr?subject=Diagnostic%20SDR%20Web%20${code}">contact@rtl-sdr.fr</a>.`;
-      envoyer.hidden = true; annuler.textContent = "Fermer";
-    } catch (e) { res.className = "diag-resultat erreur"; res.textContent = `✗ Envoi impossible : ${e.message}`; envoyer.disabled = false; }
-  };
-  document.body.append(d); d.showModal(); zone.focus();
-}
-$("#b-diag").onclick = ouvrirDiagnostic;
+    if (encodeur.encode(diagnostic).length <= 3000) sessionStorage.setItem("sdr-web:diagnostic", diagnostic);
+  } catch { /* Le formulaire reste accessible si la capture du diagnostic échoue. */ }
+});

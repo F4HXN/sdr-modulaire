@@ -13,12 +13,20 @@ modules à chaud**, sans redémarrer.
 - Spectre + waterfall (FFT 1024 à 16384, moyenne, plancher/plafond, échelle auto)
 - Afficheur de fréquence façon transceiver : molette sur un chiffre, clic haut/bas, double-clic pour saisir
 - Accord par clic sur le spectre ou le waterfall (calé sur le pas), molette = ± 1 pas, ↑/↓ et PgPréc/PgSuiv au clavier
+- **VFO au milieu** (panneau, coché par défaut) : spectre et waterfall centrés sur la fréquence écoutée (70 % de la bande
+  au plus) ; la clé reste accordée ~10 % du taux sous le VFO (raie centrale hors du canal) et n'est réaccordée que si le
+  VFO s'éloigne ; le waterfall glisse avec la fréquence au lieu de s'effacer
+- **Centrer** (bouton à côté de la fréquence, touche C) : accorde au milieu du signal le plus fort autour du VFO
+  (centre de gravité de sa puissance au-dessus du bruit, à 10 Hz près), par exemple un hotspot décalé de quelques kHz
+- Waterfall aligné sur le spectre quelle que soit la largeur affichée (avant : comprimé vers la gauche jusqu'à 7 %
+  quand le nombre de points n'était pas une puissance de 2, avec le zoom)
 - Modes : AM, NFM, WFM (mono, désaccentuation 50 µs), USB, LSB, CW (note 700 Hz)
 - Bande passante réglable par mode (mémorisée), AGC audio, squelch en dBFS, volume
 - Détection de la clé : modèle, tuner, couverture, paliers de gain, taux max ; options non prises en charge grisées, fréquence en rouge hors couverture (menu Source → Informations sur le matériel)
 - RTL-SDR : taux d'échantillonnage, gain RF (auto ou manuel), correction ppm, échantillonnage direct I/Q (HF sur V3), bias-T
 - Saturation de la clé affichée en continu (part des échantillons écrêtés, en rouge au-delà de 0,05 %) et bouton « Ajuster » : gain le plus fort sans saturation, trouvé par dichotomie sur les paliers du tuner (~6 s), puis niveaux du spectre recalés ; même chose dans SDR Web
-- Sources de son déjà démodulé (menu Source) : **Son du PC**, une entrée son au choix dans une liste (carte son, codec USB d'un transceiver…), ou **IC-7300 (serveur)**, le son de l'IC-7300 lu sur le PC de la radio (PipeWire-Pulse TCP 4713, serveur d'IC-7300 Scope). Pas de démodulation : spectre du son de 0 à 3, 4, 6, 12 ou 24 kHz, et les modules (CW, SSTV, FT8, fax…) reçoivent ce son. Avec l'IC-7300, fréquence et mode synchronisés dans les deux sens par le serveur CAT (port 7300), en second d'IC-7300 Scope : l'émission reste à IC-7300 Scope
+- **Gestion des sources** (menu Source → Gérer les sources…) : les clés RTL-SDR branchées sont trouvées toutes seules (fabricant, produit, numéro de série, position USB) ; les autres sources sont nommées et se créent, se modifient et se suppriment (**Ajouter…**, **Modifier…** ou double-clic, **Supprimer**) : **RTL-SDR distante (rtl_tcp)** (clé d'un autre PC qui lance `rtl_tcp -a 0.0.0.0`, adresse `machine[:port]`, gain, PPM, bias-T et échantillonnage direct transmis), son du PC (entrée au choix), **son réseau** (le son d'un autre PC par PipeWire-Pulse TCP 4713, sans pilotage), **fichier audio** (WAV de tout taux rejoué en boucle à 48 kHz pour les décodeurs) ; « Tester la connexion » pour les sources réseau. La relecture d'un fichier IQ reste dans le module Enregistreur IQ ; plusieurs du même type possibles (deux serveurs rtl_tcp…). Source en service en vert, **Utiliser cette source**, **▶ Démarrer la source** / **■ Arrêter la source**. Le menu Source liste les mêmes sources pour un choix rapide ; les anciens réglages (serveur, compte SSH, entrée son) deviennent des sources nommées au premier lancement
+- Sources de son déjà démodulé (menu Source) : **Son du PC**, une entrée son au choix dans une liste (carte son, codec USB d'un transceiver…), ou **Son réseau**, le son d'un autre PC (PipeWire-Pulse TCP 4713). Pas de démodulation : spectre du son de 0 à 3, 4, 6, 12 ou 24 kHz, et les modules (CW, SSTV, FT8, fax…) reçoivent ce son.
 - Convertisseur HF (Ham It Up…) : décalage en MHz dans les réglages ; l'afficheur et le spectre montrent la vraie fréquence HF, la clé est accordée sur fréquence + décalage
 - Réglages, modules actifs et disposition des fenêtres retrouvés au lancement suivant
 
@@ -84,16 +92,17 @@ sdrmod/
   modules.py       Module, Contexte, GestionnaireModules
   signature.py     vérification Ed25519 du catalogue des modules (Python pur)
   sources/         rtlsdr_source.py (une classe Source par matériel),
-                   audio_source.py (son du PC, IC-7300 par le réseau, synchro CI-V),
+                   audio_source.py (son du PC),
+                   autres_sources.py (rtl_tcp, son réseau, fichier audio),
                    simulation.py (émetteurs fictifs, pour les tests automatiques seulement)
   demods/          am.py, fm.py, blu.py              (un fichier = un ou plusieurs modes)
   ui/              fenêtre, waterfall, afficheur, panneau, dialogue modules
 modules/           smetre.py, enregistreur_wav.py, memoires.py, journal_activite.py,
                    capteurs_433.py, stereo_rds_fm.py
-modules-a-telecharger/  adsb.py, scanner_memoires.py, scanner_frequences.py,
+modules-a-telecharger/  adsb.py, scanner_frequences.py,
                         pilotage_rigctl.py, sstv.py, decodeur_cw.py, decodeur_aprs.py (non chargés d'office : à copier dans ~/.config/sdr-modulaire/modules/)
 outils/decodeur_cw/     entraînement du réseau du Décodeur CW (PyTorch, non nécessaire à l'exécution)
-tests/             test_dsp.py, test_interface.py, test_materiel.py, test_catalogue.py, test_sstv.py, test_decodeur_cw.py, test_decodeur_aprs.py, test_decodeur_dmr.py, test_tonalites.py, test_enregistreur_iq.py, test_decodeur_acars.py, test_fax_meteo.py, test_decodeur_ais.py, test_gain.py, test_memoires.py
+tests/             test_dsp.py, test_interface.py, test_materiel.py, test_catalogue.py, test_sstv.py, test_decodeur_cw.py, test_decodeur_aprs.py, test_correction_ppm.py, test_centrage.py, test_tonalites.py, test_enregistreur_iq.py, test_decodeur_acars.py, test_fax_meteo.py, test_decodeur_ais.py, test_gain.py, test_memoires.py
 ```
 
 ## Trois niveaux d'extension
@@ -149,7 +158,8 @@ QT_QPA_PLATFORM=offscreen python3 -m tests.test_catalogue             # signatur
 python3 -m tests.test_sstv                                            # décodeur SSTV sur signaux synthétiques
 python3 -m tests.test_decodeur_cw                                     # Décodeur CW de bout en bout (IQ → mode CW → texte)
 python3 -m tests.test_decodeur_aprs                                   # Décodeur APRS sur trames AFSK synthétiques
-QT_QPA_PLATFORM=offscreen python3 -m tests.test_decodeur_dmr dmr.wav  # Décodeur DMR sur un flux de relais synthétique
+QT_QPA_PLATFORM=offscreen HOME=$(mktemp -d) python3 -m tests.test_centrage  # VFO au milieu, Centrer, waterfall aligné sur le spectre
+QT_QPA_PLATFORM=offscreen python3 -m tests.test_correction_ppm     # Correction PPM : écart d'un émetteur, test 4G complet (OFDM simulé, écart replié)
 QT_QPA_PLATFORM=offscreen python3 -m tests.test_tonalites          # CTCSS, DTMF et 1750 Hz sur des émissions NFM synthétiques
 QT_QPA_PLATFORM=offscreen HOME=$(mktemp -d) python3 -m tests.test_enregistreur_iq  # formats IQ, enregistrement et relecture dans l'appli
 QT_QPA_PLATFORM=offscreen python3 -m tests.test_decodeur_acars      # ACARS : MSK synthétique, corrections, 3 canaux ensemble
@@ -164,15 +174,22 @@ QT_QPA_PLATFORM=offscreen HOME=$(mktemp -d) python3 -m tests.test_memoires  # m�
 Fournis avec l'application : S-mètre (cadran à aiguille et barre de LED, comme dans SDR Web), Mémoires, Enregistreur audio (WAV), Journal d'activité,
 Capteurs 433 MHz, Stéréo et RDS en FM.
 
-Le module **Mémoires** gère les fréquences favorites : tableau numéroté (les mêmes CH que le
-scanner de mémoires), recherche, groupes, ajout / modification / suppression, double-clic pour
+Le module **Mémoires** gère les fréquences favorites : tableau numéroté, trié par nom (« Relais 2 » avant
+« Relais 10 »), recherche, groupes, ajout / modification / suppression, double-clic pour
 écouter. Tout est enregistré automatiquement ; « Sauvegarder… » écrit un CSV compatible CHIRP
 (ou un JSON) et « Importer… » relit ces fichiers, ceux de CHIRP et ceux de SDR Web.
+Groupes : bouton **Groupes…** (créer, même vide, renommer — ses mémoires suivent, un nom déjà pris réunit les deux —,
+supprimer — ses mémoires restent, sans groupe —, monter / descendre), clic droit sur la sélection pour la ranger dans un
+groupe (ou un nouveau, ou sans groupe), filtre « Sans groupe ». Ordre et groupes vides gardés dans `groupes.json`.
+Scan (comme dans SDR Web) : une case devant chaque mémoire, cochée par défaut. **Scan canaux** parcourt les
+mémoires cochées (0,35 s chacune), s'arrête quand le niveau dépasse le bruit mesuré de la marge
+réglable (10 dB par défaut) et reprend 3 s après la fin du signal. Le scan ne parcourt que les mémoires affichées
+(groupe choisi, recherche) ; la liste suit le scan (mémoire scannée en cyan, signal entendu en vert) et le canal
+s'affiche à côté de la fréquence.
 
 À télécharger (Modules → Ajouter des modules…) :
 
 - **ADS-B** : avions sur 1090 MHz, carte radar et tableau ;
-- **Scanner de mémoires** : parcourt les mémoires, s'arrête sur un signal, reprend après un silence ;
 - **Scanner de fréquences** : plage début–fin avec un pas, seuil relatif au bruit, en boucle ;
   se cale au milieu des stations plus larges que le pas (WFM) ;
 - **Décodeur SSTV** : images Martin M1/M2, Scottie S1/S2/DX, Robot 36/72, PD50 à PD290 (l'ISS émet en
@@ -193,16 +210,29 @@ scanner de mémoires), recherche, groupes, ajout / modification / suppression, d
   de saturation. Sur les 100 trames bruitées de `gen_packets -n 100` : 72 décodées (Dire Wolf : 70).
   Carte des stations comme pour l'ADS-B (positions non compressées, compressées, Mic-E, objets, items).
   Aussi dans SDR Web (`web/aprs.js`, même algorithme, mêmes trames).
-- **Décodeur FT8 / FT4** : messages FT8 (créneaux de 15 s) et FT4 (7,5 s) reçus en USB, décodés par `jt9`
-  de WSJT-X (`sudo apt install wsjtx`). Horloge synchronisée (NTP) requise. Liste « Bande » : 160 m à 70 cm,
-  fréquences d'appel de WSJT-X, accord en USB d'un clic (clé qui reçoit la HF ou convertisseur).
+- **Décodeur FT8 / FT4 / FT2** : messages FT8 (créneaux de 15 s), FT4 (7,5 s) et FT2 (3,75 s, mode
+  expérimental) reçus en USB, décodés par `jt9` de WSJT-X (`sudo apt install wsjtx`). Le FT2 demande le `jt9`
+  de WSJT-X Improved 3.1 ou plus récent (option `-2`) : le module le cherche dans `$SDRMOD_JT9_FT2`, le PATH,
+  `~/.local/lib/wsjtx-improved/` et `/usr/bin`, et le reconnaît en lisant le fichier sans l'exécuter.
+  Horloge synchronisée (NTP) requise. Liste « Bande » : 160 m à 70 cm, fréquences d'appel de WSJT-X
+  (FT2 : table provisoire de WSJT-X Improved, 160 m à 2 m sauf 80 m en Région 1), accord en USB d'un clic
+  (clé qui reçoit la HF ou convertisseur). Test : `python3 -m tests.test_decodeur_ft`.
   Aussi dans SDR Web (`web/ft8-worker.js`, moteur ft8_lib compilé en WebAssembly dans `web/ft8-lib/`).
-- **Décodeur DMR** (données, sans logiciel externe) : sur la fréquence du VFO, quel que soit le mode, il affiche
-  les appels des relais et du direct : slot (TS1, TS2), color code, groupe (TG) ou appel privé, ID et alias
-  de l'émetteur, chiffrement, urgence, durée ; les SMS (paquets IP, Motorola TMS, blocs 1/2 et 3/4) ; les CSBK
-  sur demande. L'appel est trouvé même sans son en-tête (LC intégré des salves vocales). La voix (AMBE+2) n'est
-  pas décodée. Codes de la norme ETSI TS 102 361-1 vérifiés avec dsd-fme sur le flux de `tests/test_decodeur_dmr.py`.
-  Aussi dans SDR Web (`web/dmr.js`, même algorithme, mêmes résultats).
+- **Décodeur WSPR** : balises WSPR reçues en USB, décodées par `wsprd` de WSJT-X sur les cycles de 2 min
+  (114 s enregistrées à partir de chaque minute paire UTC). Tableau : heure, S/B, Δt, fréquence, dérive, indicatif,
+  locator, puissance, et distance si « Mon locator » est rempli. Liste « Bande » : 2200 m à 70 cm, fréquences d'accord
+  de WSJT-X, accord en USB d'un clic. Mode « Profond » (`wsprd -d`). Journal CSV par mois dans le dossier du module. Responsive : boutons
+  repliés sur plusieurs lignes, colonnes secondaires (dérive, Δt, dBm, fréquence, km) masquées quand la place manque,
+  largeur partagée entre les colonnes ; dans la fenêtre « Agrandir », le texte suit la taille de la fenêtre.
+  Test : `tests/test_decodeur_wspr.py`.
+
+- **Correction PPM** : mesure l'erreur de fréquence de la clé et la corrige (réglage « Correction (ppm) » du panneau).
+  *Sur la fréquence écoutée* : écart d'un émetteur dont la fréquence est connue (relais, balise, hotspot bien réglé),
+  mesuré pendant qu'il dépasse de 10 dB le bruit voisin, en Hz et en ppm ; « Corriger » applique le réglage. C'est le plus
+  juste pour la bande écoutée (avec un tuner FC0013, l'erreur change avec la fréquence). *Test 4G* : la clé passe ~1 s
+  sur cinq canaux 4G (768 à 816 MHz, 1,92 MS/s), l'écart est lu sur le préfixe cyclique des symboles, puis fréquence,
+  mode, taux et gain sont rétablis ; « Appliquer » règle la clé. Le repli à 15 kHz près est levé par l'accord des relais
+  (juste même avec une clé à plus de 9 ppm du réglage). Essayé sur une NESDR SMArt v5 : -10,3 ppm, cinq relais à 0,2 ppm près.
 - **Tonalités CTCSS et DTMF** (relais VHF / UHF) : sur la fréquence du VFO, quel que soit le mode, la sous-porteuse
   CTCSS d'accès d'un relais (tonalité normalisée parmi les 52, fréquence mesurée au centième de hertz, déviation,
   durée), les codes DTMF entendus (regroupés en séquences) et la tonalité 1750 Hz d'ouverture des relais.
@@ -217,7 +247,7 @@ scanner de mémoires), recherche, groupes, ajout / modification / suppression, d
   Lecture des champs vérifiée sur les exemples de la documentation de gpsd ; sur un banc de 40 salves avec ±1,5 kHz de
   décalage : toutes jusqu'à 15 dB de C/N, ~3/4 à 13 dB. Aussi dans SDR Web (`web/ais.js`, mêmes résultats).
 - **Fax météo (WEFAX)** (ondes courtes) : cartes des stations météo (DWD Pinneberg 3 855 · 7 880 · 13 882,5 kHz,
-  Northwood, Athènes, Boston), choisies dans une liste (ou VFO en USB + 1,9 kHz) ; repris du décodeur d'IC-7300 Scope.
+  Northwood, Athènes, Boston), choisies dans une liste (ou VFO en USB + 1,9 kHz).
   Le module extrait le canal de la station dans les IQ (mode du VFO indifférent), attend le signal de départ, cale le
   bord gauche et la pente sur le phasage, trace la carte et l'enregistre en PNG au signal d'arrêt. Démarrage à la main,
   clic sur le bord gauche, pente réglable, inversion (LSB), bouton « Accorder » (USB 1,9 kHz sous la fréquence annoncée).
@@ -242,12 +272,12 @@ scanner de mémoires), recherche, groupes, ajout / modification / suppression, d
 
 ## Pistes
 
-Déjà réalisées : stéréo + RDS en WFM, scanner de mémoires, scanner de fréquences, ADS-B,
-capteurs 433 MHz, pilotage rigctl (Gpredict), décodeur SSTV, décodeur CW, décodeur APRS, décodeur FT8/FT4,
-décodeur DMR (données), tonalités CTCSS / DTMF / 1750 Hz, enregistreur IQ, décodeur ACARS, fax météo, décodeur AIS, convertisseur HF,
+Déjà réalisées : stéréo + RDS en WFM, scans des mémoires, scanner de fréquences, ADS-B,
+capteurs 433 MHz, pilotage rigctl (Gpredict), décodeur SSTV, décodeur CW, décodeur APRS, décodeur FT8/FT4/FT2, décodeur WSPR,
+tonalités CTCSS / DTMF / 1750 Hz, enregistreur IQ, décodeur ACARS, fax météo, décodeur AIS, convertisseur HF,
 version navigateur (SDR Web).
 
-Restent : voix DMR (dsd-fme dans l'appli), envoi des trames APRS vers aprs.jerko.fr / APRS-IS,
+Restent : envoi des trames APRS vers aprs.jerko.fr / APRS-IS,
 WSPR via `jt9`, sortie MQTT vers InfluxDB/Grafana, serveur web pour
 l'écoute à distance.
 

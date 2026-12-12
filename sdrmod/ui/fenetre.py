@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import logging
-import time
 
 import numpy as np
 from PySide6.QtCore import QByteArray, QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QComboBox, QInputDialog, QDockWidget, QFrame, QLabel, QMainWindow,
+from PySide6.QtWidgets import (QComboBox, QDockWidget, QFrame, QLabel, QMainWindow,
                                QMessageBox, QAbstractScrollArea, QScrollArea, QSizePolicy, QSlider, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__
@@ -18,11 +17,11 @@ from ..config import PAS_ACCORD, Reglages
 from ..demods import decouvrir
 from ..modules import Contexte, GestionnaireModules
 from ..moteur import Moteur
-from ..sources import SOURCES, TOUTES_SOURCES, lister_entrees
-from ..sources.audio_source import plage_filtre
+from ..sources import SOURCES, TOUTES_SOURCES
 from ..sources.rtlsdr_source import libelle_cle, lister_cles
 from .afficheur import AfficheurFrequence
 from .dialogue_modules import DialogueModules
+from .dialogue_sources import TYPES as TYPES_SOURCES, DialogueSources, perso_en_service, sources_perso
 from .panneau import PanneauReglages, texte_plages
 from .vue_spectre import VueSpectre
 
@@ -40,8 +39,13 @@ def extensible(widget: QWidget) -> bool:
                if not z.isHidden())
 
 
+
+# Anciens noms de modules → nouveaux (réglages enregistrés avec l'ancien nom).
+ANCIENS_NOMS = {"Décodeur FT8 / FT4": "Décodeur FT8 / FT4 / FT2"}
+
 class DockModule(QDockWidget):
     ferme = Signal(str)
+    taille_changee = Signal()             # le contenu demande une autre hauteur (ligne affichée ou masquée…)
 
     def __init__(self, nom: str, widget: QWidget, parent) -> None:
         super().__init__(nom, parent)
@@ -63,27 +67,93 @@ class DockModule(QDockWidget):
         contenu = QVBoxLayout(cadre)
         contenu.setContentsMargins(10, 10, 10, 10)
         contenu.addWidget(widget)
-        # Un module qui ne s'allonge pas (S-mètre, CW…) garde un cadre ajusté : la hauteur en trop
-        # passe sous le cadre, pas en vide à l'intérieur.
+        contenu.addStretch(0)               # détaché : place en trop sous le module, commandes en haut
+        self.lay_contenu = contenu
+        self._plafonds: list = []           # listes plafonnées dans la colonne, libérées une fois détaché
+        # Dans la colonne, chaque module a une hauteur fixe, celle que demande son contenu (listes
+        # comprises) : la place en trop passe sous le cadre, jamais en vide à l'intérieur. Détaché en
+        # fenêtre, un module à liste (Mémoires, journaux) s'étire avec la fenêtre.
+        self.cadre = cadre
         self.extensible = extensible(widget)
         support = QWidget()
         pile = QVBoxLayout(support)
         pile.setContentsMargins(0, 0, 0, 0)
-        pile.addWidget(cadre, 1 if self.extensible else 0)
-        if not self.extensible:
-            pile.addStretch(1)
+        pile.addWidget(cadre)
+        pile.addStretch(1)
+        self.pile = pile
         self.setWidget(support)
+        self._politique_contenu = widget.sizePolicy().verticalPolicy()
+        self._regler_etirement(False)
+        self.topLevelChanged.connect(self._regler_etirement)
+        cadre.installEventFilter(self)
+
+    def _regler_etirement(self, detache: bool) -> None:
+        etire = detache                     # détaché : le cadre remplit la fenêtre
+        self.cadre.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding if etire else QSizePolicy.Fixed)
+        self.pile.setStretch(0, 1 if etire else 0)
+        self.pile.setStretch(1, 0 if etire else 1)
+        # Détaché : une liste plafonnée dans la colonne (décodages FT8 sur 3 lignes…) grandit avec la
+        # fenêtre ; sans liste qui s'étire, la place en trop passe sous le module (commandes en haut).
+        if detache and not self._plafonds:
+            self._plafonds = [(z, z.maximumHeight(), z.sizePolicy().verticalPolicy())
+                              for z in self.contenu.findChildren(QAbstractScrollArea)
+                              if not z.isHidden() and z.maximumHeight() < 2000]
+            for z, _, _ in self._plafonds:
+                z.setMaximumHeight(16777215)
+                z.setSizePolicy(z.sizePolicy().horizontalPolicy(), QSizePolicy.Expanding)
+        elif not detache and self._plafonds:
+            for z, haut, pol in self._plafonds:
+                z.setMaximumHeight(haut)
+                z.setSizePolicy(z.sizePolicy().horizontalPolicy(), pol)
+            self._plafonds = []
+        grandit = detache and (self.extensible or bool(self._plafonds))
+        self.contenu.setSizePolicy(self.contenu.sizePolicy().horizontalPolicy(),
+                                   QSizePolicy.Expanding if grandit else self._politique_contenu)
+        self.lay_contenu.setStretch(0, 1 if grandit else 0)
+        self.lay_contenu.setStretch(1, 0 if grandit else 1)
+        if detache:
+            QTimer.singleShot(0, self._en_fenetre)
+        else:
+            self.setWindowTitle(self.nom)
+
+    def _en_fenetre(self) -> None:
+        """Module détaché : vraie fenêtre, avec la barre de titre du système. Le cadre que Qt dessine
+        lui-même autour d'un dock flottant ne se déplace ni ne se redimensionne sous Wayland ; une fenêtre
+        normale, si (barre de titre, bords). La fermer remet le module dans la colonne."""
+        if not self.isFloating() or self.windowFlags() & Qt.WindowType_Mask == Qt.Window:
+            return
+        # taille d'ouverture : celle du module (pas sa place dans la colonne), plus grande s'il a une liste
+        largeur = max(self.contenu.sizeHint().width() + 24, 560 if self._plafonds or self.extensible else 320)
+        hauteur = self.hauteur_optimale() + (300 if self._plafonds else 0)
+        if self.extensible:
+            hauteur = max(hauteur, 560)
+        self.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowTitleHint
+                            | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+        self.setWindowTitle(f"{self.nom} — SDR Modulaire")
+        self.resize(largeur, hauteur)
+        self.show()
+
+    def hauteur_optimale(self) -> int:
+        """Hauteur du module dans la colonne : son contenu, plus la barre de titre du dock."""
+        return self.cadre.sizeHint().height() + self.sizeHint().height() - self.widget().sizeHint().height()
+
+    def eventFilter(self, objet, ev) -> bool:
+        if objet is self.cadre and ev.type() == QEvent.LayoutRequest:
+            self.taille_changee.emit()
+        return super().eventFilter(objet, ev)
 
     def closeEvent(self, ev) -> None:
+        if self.isFloating():               # fenêtre détachée fermée : le module revient dans la colonne
+            ev.ignore()
+            self.setFloating(False)
+            return
         self.ferme.emit(self.nom)
         super().closeEvent(ev)
 
 
 class FenetrePrincipale(QMainWindow):
     _erreur_module = Signal(object, str)
-    SILENCE_RADIO = 1.5           # s après un réglage local pendant lesquels on ne relit pas l'IC-7300
-    _t_reglage_local = 0.0
-    _suivi_en_cours = False       # vrai pendant que l'on recopie ici un réglage lu sur la radio
+    SANS_ACCORD = ("son_pc", "son_reseau", "fichier_audio")   # son déjà démodulé sans radio pilotée : pas de fréquence
 
     def __init__(self, source: str | None = None) -> None:
         super().__init__()
@@ -106,6 +176,7 @@ class FenetrePrincipale(QMainWindow):
         m.convertisseur = r.convertisseur
         m.volume, m.squelch, m.agc_actif = r.volume, r.squelch, r.agc
         m.taille_fft, m.moyennage, m.zoom = r.taille_fft, r.moyennage, r.zoom
+        m.vfo_milieu = r.vfo_milieu
         m.zoom_audio = r.zoom_audio
 
         self._construire_interface()
@@ -115,7 +186,7 @@ class FenetrePrincipale(QMainWindow):
         self.modules = GestionnaireModules(Contexte(self.bus, self))
         self.modules.decouvrir()
         self.docks: dict[str, DockModule] = {}
-        for nom in list(r.modules_actifs):
+        for nom in [ANCIENS_NOMS.get(n, n) for n in r.modules_actifs]:   # modules renommés : repris sous leur nouveau nom
             if nom in self.modules.classes:
                 self.activer_module(nom, silencieux=True)
 
@@ -158,11 +229,21 @@ class FenetrePrincipale(QMainWindow):
 
         self.afficheur = AfficheurFrequence()
         barre.addWidget(self.afficheur)
-        # Canal affiché à côté de la fréquence par un module (ex. scanner de mémoires), vide sinon.
+        # Canal affiché à côté de la fréquence par un module (ex. scans du module Mémoires), vide sinon.
         self.l_canal = QLabel()
         self.l_canal.setStyleSheet("QLabel { color: #ffb300; font: bold 13pt 'DejaVu Sans Mono'; padding: 0 8px; }")
+        # largeur fixe (32 caractères, comme SDR Web) : le cadre de la fréquence ne bouge pas quand le canal change
+        self.l_canal.ensurePolished()
+        self.l_canal.setFixedWidth(self.l_canal.fontMetrics().horizontalAdvance("M" * 32) + 16)
         self.a_canal = barre.addWidget(self.l_canal)       # dans une barre d'outils, on masque l'action
         self.a_canal.setVisible(False)
+        barre.addSeparator()
+
+        self.b_centrer = QToolButton()
+        self.b_centrer.setText("Centrer")
+        self.b_centrer.setToolTip("Accorder au milieu du signal reçu autour de la fréquence (raccourci : C)")
+        self.b_centrer.clicked.connect(self.centrer_sur_signal)
+        barre.addWidget(self.b_centrer)
         barre.addSeparator()
 
         barre.addWidget(QLabel(" Mode "))
@@ -178,7 +259,7 @@ class FenetrePrincipale(QMainWindow):
         barre.addWidget(self.c_pas)
         barre.addSeparator()
 
-        # Volume du son sur les haut-parleurs, toujours à portée (synchronisé avec le panneau).
+        # Volume du son sur les haut-parleurs, toujours à portée (le seul curseur de volume).
         barre.addWidget(QLabel(" Volume "))
         self.s_volume = QSlider(Qt.Horizontal)
         self.s_volume.setRange(0, 100)
@@ -221,7 +302,7 @@ class FenetrePrincipale(QMainWindow):
         self.defil_modules = QScrollArea()
         self.defil_modules.setWidget(self.zone_modules)
         self.defil_modules.setWidgetResizable(True)
-        self.defil_modules.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.defil_modules.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)   # colonne plus étroite qu'un module
         self.defil_modules.setFrameShape(QFrame.NoFrame)
         self.dock_modules = QDockWidget("Modules", self)
         self.dock_modules.setObjectName("dock_modules")
@@ -230,6 +311,8 @@ class FenetrePrincipale(QMainWindow):
         self.dock_modules.setFeatures(QDockWidget.NoDockWidgetFeatures)
         self.addDockWidget(Qt.RightDockWidgetArea, self.dock_modules)
         self.dock_modules.hide()
+        self.dock_modules.installEventFilter(self)     # largeur réglée à la souris : retenue
+        self._colonne_visible = False
         self.defil_modules.viewport().installEventFilter(self)   # hauteur visible changée : on réajuste
 
         # menus
@@ -254,6 +337,7 @@ class FenetrePrincipale(QMainWindow):
 
         for touche, n in ((Qt.Key_Up, 1), (Qt.Key_Down, -1), (Qt.Key_PageUp, 10), (Qt.Key_PageDown, -10)):
             QShortcut(QKeySequence(touche), self, activated=lambda n=n: self._pas(n))
+        QShortcut(QKeySequence(Qt.Key_C), self, activated=self.centrer_sur_signal)
 
     def _connecter(self) -> None:
         m, p = self.moteur, self.panneau
@@ -279,20 +363,18 @@ class FenetrePrincipale(QMainWindow):
         p.largeur_change.connect(self._changer_largeur)
         p.agc_change.connect(lambda v: self._param("agc", "agc_actif", v))
         p.squelch_change.connect(self._changer_squelch)
-        p.volume_change.connect(self._changer_volume)
         self.s_volume.valueChanged.connect(lambda v: self._changer_volume(v / 100))
         self.b_muet.toggled.connect(lambda _: self._changer_volume(self.reglages.volume))
         p.fft_change.connect(lambda v: self._param("taille_fft", "taille_fft", v))
         p.moyennage_change.connect(lambda v: self._param("moyennage", "moyennage", v))
         p.zoom_change.connect(self._changer_zoom)
+        p.vfo_milieu_change.connect(self._changer_vfo_milieu)
         p.niveaux_change.connect(self._changer_niveaux)
         p.auto_echelle.connect(self._echelle_auto)
         p.ajuster_gain.connect(self._ajuster_gain)
         self._ajustement = None
         self._minuterie_sat = QTimer(self, interval=500, timeout=self._maj_saturation)
         self._minuterie_sat.start()
-        self._minuterie_radio = QTimer(self, interval=250, timeout=self._suivre_radio)
-        self._minuterie_radio.start()
 
     @staticmethod
     def _texte_pas(p: int) -> str:
@@ -311,21 +393,11 @@ class FenetrePrincipale(QMainWindow):
     def regler_frequence(self, f: float) -> None:
         r = self.reglages
         f = max(0.0, float(f))
-        if r.source == "ic7300":
-            # la fréquence est celle de la radio : envoyée par CI-V, pas de recentrage de clé
-            if not 30_000 <= f <= 74_800_000:
-                self._maj_vfo()     # hors de la couverture de l'IC-7300 : on garde la fréquence actuelle
-                return
-            r.centre, r.decalage = f, 0.0
-            self.moteur.centre, self.moteur.decalage = f, 0.0
-            if not self._suivi_en_cours:
-                self._t_reglage_local = time.monotonic()
-            self.moteur.commande_source("regler_frequence", f)
-            self._maj_vfo()
-            return
         bas, haut = self._bande()
         limite = r.taux / 2 * 0.92
-        if f + bas < r.centre - limite or f + haut > r.centre + limite:
+        # VFO au milieu : la clé reste accordée ~10 % du taux sous le VFO (affichage centré de largeur fixe)
+        loin = r.vfo_milieu and not 0.05 * r.taux <= f - r.centre <= 0.15 * r.taux
+        if loin or f + bas < r.centre - limite or f + haut > r.centre + limite:
             # hors de la bande visible : on recentre, VFO légèrement à droite du centre (évite le pic DC)
             centre = max(0.0, f - r.taux * 0.1)
             plages = self._plages()
@@ -345,15 +417,52 @@ class FenetrePrincipale(QMainWindow):
         self.moteur.decalage = r.decalage
         self._maj_vfo()
 
+    def _changer_vfo_milieu(self, oui: bool) -> None:
+        self.reglages.vfo_milieu = self.moteur.vfo_milieu = oui
+        self.regler_frequence(self.reglages.frequence)
+
+    def centrer_sur_signal(self) -> None:
+        """Accorde au milieu du signal le plus fort autour du VFO (± la bande passante, 12,5 kHz au moins) :
+        centre de gravité de la puissance au-dessus du bruit, au hertz près (10 Hz)."""
+        if self.reglages.source in self.SANS_ACCORD:
+            return
+        db, x = self.vue.dernier_spectre(), getattr(self.vue, "x", None)
+        if db is None or x is None or len(x) != len(db):
+            self.statusBar().showMessage("Centrer : pas encore de spectre (récepteur arrêté ?)", 4_000)
+            return
+        f0 = self.reglages.frequence
+        bas, haut = self._bande()
+        demi = max(haut - bas, 12_500.0)
+        hz = np.asarray(x, dtype=float) * 1e6
+        dedans = np.abs(hz - f0) <= demi
+        if dedans.sum() < 3:
+            return
+        bruit = float(np.median(db))
+        p, h = np.asarray(db, dtype=float)[dedans], hz[dedans]
+        k = int(np.argmax(p))
+        if p[k] < bruit + 8:
+            self.statusBar().showMessage("Centrer : aucun signal au-dessus du bruit près de la fréquence", 4_000)
+            return
+        seuil = max(bruit + 6, p[k] - 25)           # le signal autour de son pic, sans le bruit
+        g = k
+        while g > 0 and p[g - 1] > seuil:
+            g -= 1
+        d = k
+        while d < len(p) - 1 and p[d + 1] > seuil:
+            d += 1
+        lin = 10 ** (p[g:d + 1] / 10)
+        f = round(float((h[g:d + 1] * lin).sum() / lin.sum()) / 10) * 10
+        self.regler_frequence(f)
+        self.statusBar().showMessage(f"Centré sur le signal : {f / 1e6:.5f} MHz ({f - f0:+.0f} Hz)", 5_000)
+
     def _clic_spectre(self, f: float) -> None:
-        if self.reglages.source in ("son_pc", "ic7300"):
+        if self.reglages.source in self.SANS_ACCORD:
             return              # spectre du son (0–24 kHz), en marche ou non : un clic n'y désigne pas une fréquence radio
         pas = self._pas_actuel()
         self.regler_frequence(round(f / pas) * pas)
 
     def _cle_pas(self) -> str:
-        """Le pas d'accord est gardé à part pour l'IC-7300 (HF : 100 Hz) et pour la clé (VHF : 12,5 kHz)."""
-        return "pas_ic7300" if self.reglages.source == "ic7300" else "pas"
+        return "pas"
 
     def _pas_actuel(self) -> int:
         return getattr(self.reglages, self._cle_pas())
@@ -377,78 +486,18 @@ class FenetrePrincipale(QMainWindow):
         largeur = r.largeurs.get(mode, classe.largeur_defaut)
         self.panneau.regler_demod(classe.largeur_min, classe.largeur_max, classe.pas_largeur, largeur)
         self.moteur.regler_mode(mode, largeur)
-        if self._ic7300():
-            self._plage_filtre_radio(mode)
-        if r.source == "ic7300":
-            if not self._suivi_en_cours:
-                self._t_reglage_local = time.monotonic()
-            self.moteur.commande_source("regler_mode", mode)
         if self.c_mode.currentText() != mode:
             self.c_mode.blockSignals(True)
             self.c_mode.setCurrentText(mode)
             self.c_mode.blockSignals(False)
         self._maj_vfo()
 
-    def _suivre_radio(self) -> None:
-        """Source IC-7300 : la fréquence et le mode changés sur la radio (ou dans IC-7300 Scope) suivent ici."""
-        src = self.moteur.source
-        if not (self.moteur.actif and self.reglages.source == "ic7300" and hasattr(src, "frequence_radio")):
-            return
-        # Réglage fait ici il y a peu : la source ne l'a peut-être pas encore pris en compte
-        # (il passe par le thread de lecture) ; relire la radio maintenant le défairait.
-        if time.monotonic() - self._t_reglage_local < self.SILENCE_RADIO:
-            return
-        f, mode = src.frequence_radio, src.mode_radio
-        self._suivi_en_cours = True
-        try:
-            if mode and mode != self.reglages.mode:
-                self.regler_mode(mode)
-            if f and f != round(self.reglages.frequence):
-                self.regler_frequence(f)
-        finally:
-            self._suivi_en_cours = False
-        p = self.panneau
-        if src.gain_rf_radio is not None:
-            p.afficher_gain(src.gain_rf_radio * 100 / 255)
-        if src.sql_radio is not None:
-            p.afficher_squelch(-120 + src.sql_radio * 120 / 255)
-        if src.largeur_radio is not None and p.largeur.isEnabled() and not p.largeur.hasFocus():
-            p.afficher_largeur(src.largeur_radio)
-        if src.etat_cat != getattr(self, "_etat_cat", None):
-            self._etat_cat = src.etat_cat
-            self._maj_statut()
-
-    def _plage_filtre_radio(self, mode: str) -> None:
-        """Bande passante = filtre de l'IC-7300 : ses crans dans ce mode (fixe en FM)."""
-        plage = plage_filtre(mode)
-        src = self.moteur.source
-        actuelle = getattr(src, "largeur_radio", None)
-        if plage is None:
-            self.panneau.regler_demod(15_000, 15_000, 1, 15_000)    # FM : filtre fixe
-            return
-        mini, maxi, pas = plage
-        self.panneau.regler_demod(mini, maxi, pas, actuelle if actuelle else min(max(2_400, mini), maxi))
-
-    def _basculer_reglages_radio(self, actif: bool) -> None:
-        """Source IC-7300 en marche : squelch, gain RF et bande passante règlent la radio.
-        À l'arrêt, le panneau reprend les réglages locaux (squelch en dBFS, gain de la clé)."""
-        r, p = self.reglages, self.panneau
-        if actif:
-            self.moteur.squelch = -120.0        # pas de squelch local : celui de la radio commande
-            p.mode_ic7300(True, -120.0)
-            self._plage_filtre_radio(r.mode)
-        else:
-            self.moteur.squelch = r.squelch
-            p.mode_ic7300(False, r.squelch)
-            p.gain_auto.blockSignals(True)
-            p.gain_auto.setChecked(r.gain is None)
-            p.gain_auto.blockSignals(False)
-            p._maj_libelles()
-            self.regler_mode(r.mode)            # bande passante du démodulateur
-
     def afficher_canal(self, texte: str | None) -> None:
         """Texte affiché à côté de la fréquence (None ou vide : rien)."""
-        self.l_canal.setText(texte or "")
+        texte = texte or ""
+        place = self.l_canal.width() - 16                 # trop long : coupé avec « … », texte entier en infobulle
+        self.l_canal.setText(self.l_canal.fontMetrics().elidedText(texte, Qt.ElideRight, place))
+        self.l_canal.setToolTip(texte)
         self.a_canal.setVisible(bool(texte))
 
     def _maj_vfo(self) -> None:
@@ -456,15 +505,21 @@ class FenetrePrincipale(QMainWindow):
         f = r.frequence
         bas, haut = self._bande()
         plages = self._plages()
-        hors = bool(plages) and not any(a <= f <= b for a, b in plages)
+        sans_accord = r.source in self.SANS_ACCORD
+        hors = bool(plages) and not sans_accord and not any(a <= f <= b for a, b in plages)
         self.afficheur.hors_plage = hors
         self._avertissement = f"⚠ Hors couverture du tuner ({texte_plages(plages)})" if hors else ""
         self._maj_statut()
         self.afficheur.setToolTip(f"Hors couverture : {texte_plages(plages)}" if hors else
                                   "Molette sur un chiffre pour le modifier · clic haut/bas : ± · double-clic : saisie")
-        self.afficheur.regler(f)
+        # Son du PC, son réseau, fichier audio : rien n'est accordé, la fréquence affichée est 0
+        self.afficheur.regler(0 if sans_accord else f)
+        self.afficheur.setEnabled(not sans_accord)
+        if sans_accord:
+            self.afficheur.setToolTip("Source son : pas de fréquence (le son arrive déjà démodulé)")
         self.vue.regler_vfo(f, bas, haut)
-        self.setWindowTitle(f"SDR Modulaire — {f / 1e6:.6f} MHz {r.mode}")
+        self.setWindowTitle(f"SDR Modulaire — {TOUTES_SOURCES[r.source].nom}" if sans_accord
+                            else f"SDR Modulaire — {f / 1e6:.6f} MHz {r.mode}")
         self.bus.publier("vfo", f, r.mode)
 
     # ================================================================ réglages
@@ -473,15 +528,14 @@ class FenetrePrincipale(QMainWindow):
         setattr(self.moteur, attr, valeur)
 
     def _changer_volume(self, v: float) -> None:
-        """Volume réglé depuis la barre ou le panneau : les deux curseurs restent d'accord."""
+        """Volume réglé depuis la barre du haut (seul curseur de volume)."""
         self.reglages.volume = v
         self.moteur.volume = 0.0 if self.b_muet.isChecked() else v
         pourcent = int(round(v * 100))
-        for curseur in (self.s_volume, self.panneau.volume):
-            if curseur.value() != pourcent:
-                curseur.blockSignals(True)
-                curseur.setValue(pourcent)
-                curseur.blockSignals(False)
+        if self.s_volume.value() != pourcent:
+            self.s_volume.blockSignals(True)
+            self.s_volume.setValue(pourcent)
+            self.s_volume.blockSignals(False)
         self.l_volume.setText(f"{pourcent} %")
         self.l_volume.setEnabled(not self.b_muet.isChecked())
 
@@ -508,31 +562,14 @@ class FenetrePrincipale(QMainWindow):
         setattr(self.reglages, cle, valeur)
         self.moteur.commande_source(methode, valeur)
 
-    def _ic7300(self) -> bool:
-        """Vrai quand la source en marche est l'IC-7300 : les réglages du panneau vont à la radio."""
-        return self.moteur.actif and self.reglages.source == "ic7300"
-
-    def _vers_radio(self, methode: str, valeur) -> None:
-        self._t_reglage_local = time.monotonic()
-        self.moteur.commande_source(methode, valeur)
-
     def _changer_gain(self, g) -> None:
-        if self._ic7300():
-            self._vers_radio("regler_gain", g)      # en % ; le gain de la clé (dB) reste gardé
-            return
         self.reglages.gain = g
         self.moteur.commande_source("regler_gain", g)
 
     def _changer_squelch(self, v: float) -> None:
-        if self._ic7300():
-            self._vers_radio("regler_sql", (v + 120) / 1.2)     # -120…0 du curseur → SQL 0…100 %
-            return
         self._param("squelch", "squelch", v)
 
     def _changer_largeur(self, v: float) -> None:
-        if self._ic7300():
-            self._vers_radio("regler_largeur_filtre", v)
-            return
         self.reglages.largeurs[self.reglages.mode] = v
         self.moteur.regler_largeur(v)
         self._maj_vfo()
@@ -656,8 +693,12 @@ class FenetrePrincipale(QMainWindow):
             source = SOURCES["rtlsdr"](index=r.rtlsdr_index, serie=r.rtlsdr_serie)
         elif r.source == "son_pc":
             source = SOURCES["son_pc"](r.son_pc_entree)
-        elif r.source == "ic7300":
-            source = SOURCES["ic7300"](r.ic7300_hote)
+        elif r.source == "rtl_tcp":
+            source = SOURCES["rtl_tcp"](r.rtl_tcp_hote)
+        elif r.source == "son_reseau":
+            source = SOURCES["son_reseau"](r.son_reseau_hote, r.son_reseau_entree)
+        elif r.source == "fichier_audio":
+            source = SOURCES["fichier_audio"](r.fichier_audio)
         else:
             source = TOUTES_SOURCES[r.source]()
         problemes = []
@@ -667,7 +708,7 @@ class FenetrePrincipale(QMainWindow):
                                         ("regler_ppm", r.ppm, 0),
                                         ("regler_bias_t", r.bias_t, False),
                                         ("regler_gain", r.gain, object())):
-                if valeur == defaut or (nom == "regler_gain" and r.source == "ic7300"):
+                if valeur == defaut:
                     continue
                 try:
                     getattr(src, nom)(valeur)
@@ -688,9 +729,12 @@ class FenetrePrincipale(QMainWindow):
             QMessageBox.warning(
                 self, "Démarrage impossible",
                 f"Impossible d'ouvrir la source « {source.nom} » :\n\n{exc}\n\n"
-                + ("Vérifiez que le PC de la radio est allumé et que son serveur son "
-                   "(PipeWire-Pulse, TCP 4713) accepte ce PC." if r.source == "ic7300" else
-                   "Vérifiez l'entrée son choisie dans le menu Source." if r.source == "son_pc" else
+                + ("Vérifiez l'entrée son choisie dans le menu Source." if r.source == "son_pc" else
+                   "Vérifiez que l'autre PC est allumé et y lance « rtl_tcp -a 0.0.0.0 » (port 1234 ouvert)."
+                   if r.source == "rtl_tcp" else
+                   "Vérifiez que l'autre PC est allumé et que son serveur son (PipeWire-Pulse, TCP 4713) "
+                   "accepte ce PC." if r.source == "son_reseau" else
+                   "Vérifiez le fichier choisi (Source → Gérer les sources…)." if r.source == "fichier_audio" else
                    "Vérifiez que la clé est branchée et qu'aucun autre programme ne l'utilise "
                    "(SDR Web dans le navigateur, rtl_tcp, Gqrx…)."))
             return
@@ -707,10 +751,6 @@ class FenetrePrincipale(QMainWindow):
         # et la largeur affichée est celle du son (0–4 kHz…)
         audio = actif and self.moteur.source_audio
         self.panneau.taux.setEnabled(not audio)
-        ic7300 = actif and self.reglages.source == "ic7300"
-        if ic7300 != getattr(self, "_reglages_radio", False):
-            self._reglages_radio = ic7300
-            self._basculer_reglages_radio(ic7300)
         if audio != getattr(self, "_largeurs_audio", False):
             self._largeurs_audio = audio
             if audio:
@@ -751,75 +791,57 @@ class FenetrePrincipale(QMainWindow):
             a = menu.addAction("RTL-SDR : aucune clé détectée")
             a.setEnabled(False)
         for cle, classe in SOURCES.items():
-            if cle not in ("rtlsdr", "son_pc", "ic7300"):
+            if cle != "rtlsdr" and cle not in TYPES_SOURCES:       # les autres : sources nommées ci-dessous
                 ajouter(classe.nom, cle == r.source, lambda _=False, c=cle: self._choisir_source(c))
 
-        # Son déjà démodulé : une entrée son de ce PC (liste déroulante), ou l'IC-7300 par son serveur
+        # Sources nommées (son du PC, rtl_tcp, son réseau, fichier audio), créées dans la fenêtre Gestion des sources
         menu.addSeparator()
-        sous = menu.addMenu("Son du PC")
-        if r.source == "son_pc":
-            sous.setTitle("✓ Son du PC")
-        entrees = [{"nom": "", "description": "Entrée par défaut"}] + lister_entrees()
-        for e in entrees:
-            if e["description"].startswith("Sortie : ") and not getattr(sous, "_sorties", False):
-                sous._sorties = True
-                sous.addSection("Ce que joue le PC")
-            a = QAction(e["description"], sous, checkable=True)
-            a.setChecked(r.source == "son_pc" and r.son_pc_entree == e["nom"])
-            a.setToolTip(e["nom"])
-            a.triggered.connect(lambda _=False, n=e["nom"]: self._choisir_son_pc(n))
-            groupe.addAction(a)
-            sous.addAction(a)
-        ajouter(f"IC-7300 (serveur {r.ic7300_hote})" if r.ic7300_hote else "IC-7300 (serveur)…",
-                r.source == "ic7300",
-                lambda _=False: self._choisir_source("ic7300") if r.ic7300_hote else self._demander_hote_ic7300())
-        menu.addAction("Adresse du serveur IC-7300…", self._demander_hote_ic7300)
+        actuel = perso_en_service(r)
+        for p in sources_perso(r):
+            detail = p.get("hote") or (p.get("chemin") or "").rsplit("/", 1)[-1]   # adresse, compte ou fichier
+            ajouter(f"{p['nom']} — {detail}" if detail and detail != p["nom"] else p["nom"], p is actuel,
+                    lambda _=False, p=p: self._utiliser_perso(p))
         menu.addSeparator()
+        menu.addAction("Gérer les sources…", lambda: DialogueSources(self).exec())
         menu.addAction("Informations sur le matériel…", self._afficher_materiel)
 
-    def _choisir_son_pc(self, entree: str) -> None:
-        self.reglages.son_pc_entree = entree
-        if self.reglages.source == "son_pc" and self.moteur.actif:
-            self.moteur.arreter()
-            self.demarrer()
-        else:
-            self._choisir_source("son_pc")
-
-    def _demander_hote_ic7300(self) -> None:
+    def utiliser_source(self, cle: str, index: int | None = None, serie: str | None = None,
+                        profil: dict | None = None) -> None:
+        """Passage sur une source : clé RTL-SDR (index, série) ou source nommée (profil : entrée son,
+        serveur, compte SSH). La même source déjà en marche redémarre avec ses réglages."""
         r = self.reglages
-        hote, ok = QInputDialog.getText(
-            self, "Serveur IC-7300",
-            "Adresse du PC de la radio (IC-7300 Serveur, son PipeWire-Pulse TCP 4713) :",
-            text=r.ic7300_hote)
-        hote = hote.strip()
-        if not ok or not hote:
-            return
-        r.ic7300_hote = hote
-        if r.source == "ic7300" and self.moteur.actif:
+        if profil is not None:
+            r.source_perso = profil["nom"]
+            if cle == "son_pc":
+                r.son_pc_entree = profil.get("entree", "")
+            elif cle == "rtl_tcp":
+                r.rtl_tcp_hote = profil.get("hote", "")
+            elif cle == "son_reseau":
+                r.son_reseau_hote, r.son_reseau_entree = profil.get("hote", ""), profil.get("entree", "")
+            elif cle == "fichier_audio":
+                r.fichier_audio = profil.get("chemin", "")
+        if r.source == cle and cle != "rtlsdr" and self.moteur.actif:
             self.moteur.arreter()
             self.demarrer()
         else:
-            self._choisir_source("ic7300")
+            self._choisir_source(cle, index, serie)
+
+    def _utiliser_perso(self, p: dict) -> None:
+        """Choix d'une source nommée dans le menu Source."""
+        self.utiliser_source(p["type"], profil=p)
 
     def _choisir_source(self, cle: str, index: int | None = None, serie: str | None = None) -> None:
         etait = self.moteur.actif
         if etait:
             self.moteur.arreter()
         r = self.reglages
-        if cle == "ic7300" and r.source != "ic7300":
-            r.frequence_sdr = [r.centre, r.decalage]     # la radio impose sa fréquence : on garde celle de la clé
-        elif cle != "ic7300" and r.source == "ic7300" and len(r.frequence_sdr) == 2:
-            r.centre, r.decalage = r.frequence_sdr
-            self.moteur.centre, self.moteur.decalage = r.centre, r.decalage
-            r.frequence_sdr = []
-            self._maj_vfo()
         self.reglages.source = cle
         self._afficher_pas()
         if cle == "rtlsdr" and index is not None:
             self.reglages.rtlsdr_index = index
             self.reglages.rtlsdr_serie = serie or ""
         self.infos_materiel = {}
-        self._maj_statut()
+        self._maj_vfo()                                   # fréquence 0 pour une source son
         if etait:
             self.demarrer()
 
@@ -830,15 +852,14 @@ class FenetrePrincipale(QMainWindow):
         if i.get("numero_serie"):
             detail += f", n° {i['numero_serie']}"
         texte = f"Source : {TOUTES_SOURCES[self.reglages.source].nom}{detail} ({etat})"
-        src = self.moteur.source
-        if self.moteur.actif and self.reglages.source == "ic7300" and hasattr(src, "etat_cat"):
-            texte += f" · CAT {src.etat_cat}"
         if getattr(self, "_avertissement", ""):
             texte = f"<span style='color:#ff7043;font-weight:bold'>{self._avertissement}</span>&nbsp;&nbsp;&nbsp;{texte}"
         self.lbl_source.setText(texte)
 
     # ================================================================ modules
     def activer_module(self, nom: str, silencieux: bool = False) -> bool:
+        if nom in self.modules.actifs:          # déjà là (activé par un mode ou un autre module)
+            return True
         try:
             instance = self.modules.activer(nom)
             widget = instance.creer_widget()
@@ -851,6 +872,7 @@ class FenetrePrincipale(QMainWindow):
         if widget is not None:
             dock = DockModule(nom, widget, self.zone_modules)
             dock.ferme.connect(self.desactiver_module)
+            dock.taille_changee.connect(self._ajuster_docks_plus_tard)
             self.zone_modules.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.docks[nom] = dock
             self.dock_modules.show()
@@ -859,6 +881,9 @@ class FenetrePrincipale(QMainWindow):
         return True
 
     def eventFilter(self, objet, ev) -> bool:
+        if ev.type() == QEvent.Resize and objet is self.dock_modules:
+            if self._colonne_visible and self.dock_modules.isVisible() and not getattr(self, "_largeur_imposee", False):
+                self.reglages.largeur_modules = ev.size().width()
         if ev.type() == QEvent.Resize and objet is self.defil_modules.viewport():
             if ev.size().height() != ev.oldSize().height():
                 self._ajuster_docks_plus_tard()
@@ -871,35 +896,39 @@ class FenetrePrincipale(QMainWindow):
             QTimer.singleShot(0, self._ajuster_docks)
 
     def _ajuster_docks(self) -> None:
-        """Colonne des modules à droite à la taille de leur contenu : largeur du module le plus large,
-        hauteur de chacun selon ce qu'il demande. Place en plus : aux modules extensibles (listes,
-        journaux), sinon sous le dernier cadre. Place insuffisante : chaque module garde sa hauteur
-        et la colonne défile."""
+        """Colonne des modules à droite : largeur fixe réglée à la souris (pas celle des modules),
+        hauteur fixe de chacun selon ce qu'il demande. Place en plus :
+        sous le dernier cadre. Place insuffisante : chaque module garde sa hauteur et la colonne défile."""
         self._ajustement_prevu = False
         zone = self.zone_modules
         docks = [d for d in self.docks.values()
                  if zone.dockWidgetArea(d) == Qt.RightDockWidgetArea and not d.isFloating() and d.isVisible()]
         if not docks:
             zone.setMinimumHeight(0)
+            self._colonne_visible = False
             return
-        barre = self.defil_modules.verticalScrollBar().sizeHint().width()
-        largeur = max(max(d.sizeHint().width(), d.minimumSizeHint().width()) for d in docks)
-        largeur = max(260, min(largeur, int(self.width() * 0.4)))
-        self.resizeDocks([self.dock_modules], [largeur + barre + 8], Qt.Horizontal)
+        # Largeur fixe, la même quels que soient les modules : celle réglée à la souris (bord gauche de la
+        # colonne), imposée seulement quand la colonne apparaît. Un module plus large fait défiler la colonne.
+        if not self._colonne_visible:
+            largeur = max(260, min(self.reglages.largeur_modules or 480, int(self.width() * 0.6)))
+            self._largeur_imposee = True
+            self.resizeDocks([self.dock_modules], [largeur], Qt.Horizontal)
+            self._largeur_imposee = False
+            self._colonne_visible = True
 
         # Une colonne par position horizontale : on ne règle les hauteurs que des docks empilés.
         pile = sorted((d for d in docks if abs(d.x() - docks[0].x()) < 4), key=lambda d: d.y())
         separateur = zone.style().pixelMetric(QStyle.PM_DockWidgetSeparatorExtent, None, zone)
-        voulu = [d.sizeHint().height() for d in pile]
+        voulu = [d.hauteur_optimale() for d in pile]
         total = sum(voulu) + separateur * len(pile)
         zone.setMinimumHeight(total)                  # au-delà de la hauteur visible : la colonne défile
         dispo = max(self.defil_modules.viewport().height(), total)
         reste = dispo - total
-        cibles = [i for i, d in enumerate(pile) if d.extensible] or [len(pile) - 1]   # sinon : sous le dernier cadre
         hauteurs = voulu[:]
-        for i in cibles:
-            hauteurs[i] += reste // len(cibles)
-        zone.resizeDocks(pile, hauteurs, Qt.Vertical)
+        hauteurs[-1] += reste                         # sous le dernier cadre, qui garde sa hauteur
+        if hauteurs != getattr(self, "_hauteurs_docks", None) or [id(d) for d in pile] != getattr(self, "_pile_docks", None):
+            self._hauteurs_docks, self._pile_docks = hauteurs, [id(d) for d in pile]
+            zone.resizeDocks(pile, hauteurs, Qt.Vertical)
 
     def desactiver_module(self, nom: str) -> None:
         self.modules.desactiver(nom)
@@ -982,6 +1011,9 @@ class FenetrePrincipale(QMainWindow):
         r.geometrie = bytes(self.saveGeometry().toBase64()).decode()
         r.etat_fenetre = bytes(self.saveState().toBase64()).decode()
         r.etat_modules = bytes(self.zone_modules.saveState().toBase64()).decode()
+        for dock in self.docks.values():                # fenêtres détachées : fermées avec l'application
+            if dock.isFloating():
+                dock.hide()
         for nom in list(self.modules.actifs):
             self.modules.desactiver(nom)
         try:

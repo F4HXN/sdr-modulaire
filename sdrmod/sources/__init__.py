@@ -1,4 +1,5 @@
-from .audio_source import SourceIC7300, SourceSonPC, lister_entrees
+from .audio_source import SourceSonPC, lister_entrees
+from .autres_sources import SourceFichierAudio, SourceRtlTcp, SourceSonReseau
 from .base import Source
 from .rtlsdr_source import SourceRtlSdr
 from .simulation import SourceSimulation
@@ -7,7 +8,9 @@ from .simulation import SourceSimulation
 SOURCES: dict[str, type[Source]] = {
     "rtlsdr": SourceRtlSdr,
     "son_pc": SourceSonPC,
-    "ic7300": SourceIC7300,
+    "rtl_tcp": SourceRtlTcp,
+    "son_reseau": SourceSonReseau,
+    "fichier_audio": SourceFichierAudio,
 }
 
 # Source simulée : réservée aux tests automatiques (tests/), jamais proposée dans l'application.
@@ -17,4 +20,5 @@ SOURCES_ESSAI: dict[str, type[Source]] = {
 TOUTES_SOURCES = {**SOURCES, **SOURCES_ESSAI}
 
 __all__ = ["Source", "SOURCES", "SOURCES_ESSAI", "TOUTES_SOURCES", "SourceRtlSdr", "SourceSimulation",
-           "SourceSonPC", "SourceIC7300", "lister_entrees"]
+           "SourceSonPC", "SourceRtlTcp", "SourceSonReseau",
+           "SourceFichierAudio", "lister_entrees"]

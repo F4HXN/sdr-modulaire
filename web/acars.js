@@ -7,15 +7,12 @@ import { FirComplexe, NCO, passeBas } from "./dsp.js?v=20261122-cw";
 const TAUX_ACARS = 12000, SPB = 5, LONG = 2 * SPB;
 const KI = 71e-7 / LONG, KP = 60e-3 / LONG;
 
+// Europe uniquement (demande du 11/12/2026). La 1re fréquence est celle du VFO : 131,725 MHz, au milieu,
+// pour que la bande reçue couvre toutes les autres.
 export const LISTES = [
   ["Europe : 131,525 · 131,725 · 131,825 MHz", [131_725_000, 131_525_000, 131_825_000]],
-  ["Europe principale : 131,725 MHz", [131_725_000]],
-  ["Europe : 131,525 MHz", [131_525_000]],
-  ["Europe : 131,825 MHz", [131_825_000]],
-  ["Amérique du Nord : 129,125 à 131,550 MHz", [131_550_000, 131_125_000, 130_450_000, 130_025_000, 129_125_000]],
-  ["Amérique du Nord principale : 131,550 MHz", [131_550_000]],
-  ["Japon : 131,450 MHz", [131_450_000]],
-  ["Asie et Océanie : 131,550 MHz", [131_550_000]],
+  ["Europe : 131,525 · 131,725 · 131,825 · 131,850 MHz", [131_725_000, 131_525_000, 131_825_000, 131_850_000]],
+  ["Europe : 136,750 · 136,850 · 136,900 MHz", [136_850_000, 136_750_000, 136_900_000]],
   ["Fréquence du VFO", []],
 ];
 

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signaler un bug • SDR Web</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; background: #03060d; color: #e6f4ff; font: 1rem/1.6 system-ui, sans-serif; }
+main { max-width: 42rem; margin: 3rem auto; padding: 0 1rem; }
+a { color: #72ecff; }
+form { display: grid; gap: .75rem; padding: clamp(1rem, 4vw, 2rem); background: #0a1220; border: 1px solid #295164; border-radius: 1rem; }
+.champ { display: grid; gap: .45rem; min-width: 0; padding: .85rem 1rem; background: #101d2d; border: 1px solid #46677e; border-radius: .75rem; }
+.champ:focus-within { border-color: #72ecff; }
+label { font-weight: 600; }
+input:focus-visible, textarea:focus-visible { outline: 2px solid #72ecff; outline-offset: 2px; }
+input, textarea, button { font: inherit; border-radius: .5rem; padding: .65rem .85rem; }
+input, textarea { width: 100%; border: 1px solid #6e8b9c; background: #03060d; color: inherit; }
+textarea { resize: vertical; }
+button { justify-self: start; border: 0; background: #72ecff; color: #03060d; font-weight: 650; cursor: pointer; }
+details pre { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+form p { margin: 0; color: #b4c7d8; }
+</style>
+</head>
+<body>
+<main>
+  <a href="/sdr-web.html">← Retour à SDR Web</a>
+  <h1>Signaler un bug</h1>
+  <form action="/sdr-web/signalements" method="post" accept-charset="UTF-8">
+    <div class="champ">
+      <label for="nom">Nom ou pseudo</label>
+      <input id="nom" name="nom" autocomplete="name" required maxlength="120">
+    </div>
+    <div class="champ">
+      <label for="indicatif">Indicatif (facultatif)</label>
+      <input id="indicatif" name="indicatif" autocapitalize="characters" spellcheck="false" maxlength="24">
+    </div>
+    <div class="champ">
+      <label for="email">Adresse e-mail (facultative)</label>
+      <input id="email" name="email" type="email" autocomplete="email" maxlength="254">
+    </div>
+    <div class="champ">
+      <label for="message">Description du problème</label>
+      <p id="aide">Indiquez les étapes pour reproduire le problème et, si possible, votre navigateur et votre modèle de clé.</p>
+      <textarea id="message" name="message" rows="8" required maxlength="3000" aria-describedby="aide"></textarea>
+    </div>
+    <input id="diagnostic" name="diagnostic" type="hidden">
+    <div id="diagnostic-joint" hidden>
+      <p>Le diagnostic technique capturé dans SDR Web sera joint à l’envoi.</p>
+      <details><summary>Voir le diagnostic joint</summary><pre id="apercu-diagnostic"></pre></details>
+    </div>
+    <button type="submit">Envoyer le signalement</button>
+  </form>
+</main>
+<script>
+(() => {
+  if (new URLSearchParams(location.search).get("depuis") !== "sdr") return;
+  try {
+    const cle = "sdr-web:diagnostic";
+    const diagnostic = history.state?.diagnostic ?? sessionStorage.getItem(cle);
+    sessionStorage.removeItem(cle);
+    if (!diagnostic) return;
+    const rapport = JSON.parse(diagnostic);
+    if (!rapport.date || Math.abs(Date.now() - Date.parse(rapport.date)) > 30 * 60 * 1000) return;
+    history.replaceState({ diagnostic }, "");
+    document.getElementById("diagnostic").value = diagnostic;
+    document.getElementById("apercu-diagnostic").textContent = JSON.stringify(rapport, null, 2);
+    document.getElementById("diagnostic-joint").hidden = false;
+  } catch { /* Le formulaire peut être envoyé sans diagnostic. */ }
+})();
+</script>
+</body>
+</html>

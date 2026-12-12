@@ -28,7 +28,7 @@ from scipy import signal
 
 from sdrmod.modules import Module
 
-# Fréquences préréglées : (fréquence en Hz, mode du récepteur, libellé). Ondes courtes reprises d'IC-7300 Scope.
+# Fréquences préréglées : (fréquence en Hz, mode du récepteur, libellé).
 FREQUENCES = [
     (145_800_000, "NFM", "ISS (ARISS), PD120"),
     (144_500_000, "NFM", "2 m, appel SSTV (IARU Région 1)"),

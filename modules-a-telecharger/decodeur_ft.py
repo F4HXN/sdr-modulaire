@@ -1,8 +1,16 @@
-"""Réception FT8 et FT4 en USB avec le moteur jt9 de WSJT-X."""
+"""Réception FT8, FT4 et FT2 en USB avec le moteur jt9 de WSJT-X.
+
+FT8 et FT4 : jt9 de WSJT-X. FT2 (mode expérimental, FT4 accéléré deux fois, créneaux de 3,75 s) :
+jt9 de WSJT-X Improved 3.1 ou plus récent, seul à le décoder (option -2). Le module cherche ce jt9
+dans $SDRMOD_JT9_FT2, le PATH, ~/.local/lib/wsjtx-improved/ et /usr/bin, en lisant le fichier
+sans l'exécuter.
+"""
 
 from __future__ import annotations
 
+import functools
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -22,36 +30,73 @@ from scipy.signal import resample_poly
 
 from sdrmod.modules import Module
 
-MODES = {"FT8": (15, "-8"), "FT4": (7.5, "-5")}
+# mode : (durée d'un créneau en s, option de jt9)
+MODES = {"FT8": (15, "-8"), "FT4": (7.5, "-5"), "FT2": (3.75, "-2")}
 TAUX_JT9 = 12_000
-# Fréquences d'appel (Hz) de la table par défaut de WSJT-X : (bande, FT8, FT4), None si le mode n'y est pas.
+# Fréquences d'appel (Hz) des tables par défaut de WSJT-X (FT8, FT4) et de WSJT-X Improved 3.1 (FT2,
+# « provisoires », Région 1 : le 3,578 MHz du FT2 n'est prévu qu'en Région 3). Mode absent : pas d'usage.
 BANDES = [
-    ("160 m", 1_840_000, None), ("80 m", 3_573_000, 3_575_000), ("60 m", 5_357_000, 5_357_000),
-    ("40 m", 7_074_000, 7_047_500), ("30 m", 10_136_000, 10_140_000), ("20 m", 14_074_000, 14_080_000),
-    ("17 m", 18_100_000, 18_104_000), ("15 m", 21_074_000, 21_140_000), ("12 m", 24_915_000, 24_919_000),
-    ("10 m", 28_074_000, 28_180_000), ("6 m", 50_313_000, 50_318_000), ("4 m", 70_154_000, None),
-    ("2 m", 144_174_000, 144_170_000), ("70 cm", 432_174_000, None),
+    ("160 m", {"FT8": 1_840_000, "FT2": 1_843_000}),
+    ("80 m", {"FT8": 3_573_000, "FT4": 3_575_000}),
+    ("60 m", {"FT8": 5_357_000, "FT4": 5_357_000, "FT2": 5_357_000}),
+    ("40 m", {"FT8": 7_074_000, "FT4": 7_047_500, "FT2": 7_052_000}),
+    ("30 m", {"FT8": 10_136_000, "FT4": 10_140_000, "FT2": 10_144_000}),
+    ("20 m", {"FT8": 14_074_000, "FT4": 14_080_000, "FT2": 14_084_000}),
+    ("17 m", {"FT8": 18_100_000, "FT4": 18_104_000, "FT2": 18_108_000}),
+    ("15 m", {"FT8": 21_074_000, "FT4": 21_140_000, "FT2": 21_144_000}),
+    ("12 m", {"FT8": 24_915_000, "FT4": 24_919_000, "FT2": 24_923_000}),
+    ("10 m", {"FT8": 28_074_000, "FT4": 28_180_000, "FT2": 28_184_000}),
+    ("6 m", {"FT8": 50_313_000, "FT4": 50_318_000, "FT2": 50_320_000}),
+    ("4 m", {"FT8": 70_154_000}),
+    ("2 m", {"FT8": 144_174_000, "FT4": 144_170_000, "FT2": 144_177_000}),
+    ("70 cm", {"FT8": 432_174_000}),
 ]
 
 
 def frequence_bande(bande: str, mode: str) -> int | None:
     """Fréquence d'appel d'une bande dans un mode, ou None."""
-    for nom, ft8, ft4 in BANDES:
+    for nom, frequences in BANDES:
         if nom == bande:
-            return ft8 if mode == "FT8" else ft4
+            return frequences.get(mode)
     return None
 
 
 def bande_de(frequence: float, mode: str) -> str | None:
     """Bande dont la fréquence d'appel (à 500 Hz près) est celle du VFO dans ce mode, ou None."""
-    for nom, ft8, ft4 in BANDES:
-        f = ft8 if mode == "FT8" else ft4
+    for nom, frequences in BANDES:
+        f = frequences.get(mode)
         if f is not None and abs(frequence - f) < 500:
             return nom
     return None
 
 
-MESSAGE = re.compile(r"^\d{6}\s+(-?\d+)\s+([+-]?[\d.]+)\s+(\d+)\s+[~+]\s+(.+)$")
+def mode_de(frequence: float) -> str:
+    """Mode dont la fréquence d'appel est celle du VFO (FT8 d'abord), FT8 sinon."""
+    return next((mode for mode in MODES if bande_de(frequence, mode)), "FT8")
+
+
+@functools.lru_cache(maxsize=None)
+def gere_ft2(chemin: str) -> bool:
+    """Le jt9 sait-il décoder le FT2 ? Lu dans le fichier (décodeur decft2), sans l'exécuter."""
+    try:
+        with open(chemin, "rb") as f:
+            return b"decft2" in f.read()
+    except OSError:
+        return False
+
+
+def jt9_ft2() -> str | None:
+    """Premier jt9 capable de décoder le FT2 (WSJT-X Improved 3.1 ou plus), ou None."""
+    candidats = [os.environ.get("SDRMOD_JT9_FT2"), shutil.which("jt9"),
+                 str(Path.home() / ".local/lib/wsjtx-improved/jt9"), "/usr/bin/jt9"]
+    for chemin in candidats:
+        if chemin and os.path.isfile(chemin) and os.access(chemin, os.X_OK) and gere_ft2(chemin):
+            return chemin
+    return None
+
+
+# FT8 « ~ », FT4 « + », FT2 « * » (jt9 de WSJT-X Improved)
+MESSAGE = re.compile(r"^\d{6}\s+(-?\d+)\s+([+-]?[\d.]+)\s+(\d+)\s+[~+*]\s+(.+)$")
 
 
 def decoder(executable, dossier: Path, signal, taux: int, utc: float, mode: str) -> list[str]:
@@ -67,9 +112,9 @@ def decoder(executable, dossier: Path, signal, taux: int, utc: float, mode: str)
         wav.writeframes(pcm.tobytes())
     try:
         resultat = subprocess.run(
-            [executable, option, "-d", "3", "-p", str(int(duree)),
+            [executable, option, "-d", "3", "-p", f"{duree:g}",
              "-a", str(dossier), "-t", str(dossier), str(fichier)],
-            cwd=dossier, capture_output=True, text=True, errors="replace", timeout=2 * duree,
+            cwd=dossier, capture_output=True, text=True, errors="replace", timeout=max(10, 2 * duree),
             check=True,
         )
     finally:
@@ -85,13 +130,16 @@ def decoder(executable, dossier: Path, signal, taux: int, utc: float, mode: str)
 
 
 class DecodeurFT(Module):
-    nom = "Décodeur FT8 / FT4"
-    description = "Décode les messages FT8 et FT4 reçus en USB avec jt9 (WSJT-X). Horloge UTC synchronisée requise."
+    nom = "Décodeur FT8 / FT4 / FT2"
+    description = ("Décode les messages FT8, FT4 et FT2 reçus en USB avec jt9 (WSJT-X ; FT2 : WSJT-X Improved 3.1). "
+                   "Horloge UTC synchronisée requise.")
 
     def demarrer(self) -> None:
-        self.executable = shutil.which("jt9")
+        jt9 = shutil.which("jt9")
+        self.executables = {"FT8": jt9, "FT4": jt9, "FT2": jt9_ft2()}
+        self.executable = jt9 or self.executables["FT2"]
         frequence = self.ctx.frequence()
-        mode = "FT4" if bande_de(frequence, "FT4") and not bande_de(frequence, "FT8") else "FT8"
+        mode = mode_de(frequence)
         self.reglage = (mode, frequence, self.ctx.mode(), 0)
         self.tampon = None
         self.fin_audio = None
@@ -104,7 +152,7 @@ class DecodeurFT(Module):
         if self.executable:
             self.abonner("vfo", self._vfo)
             self.abonner("audio", self._audio)
-            Thread(target=self._travail, name="FT8/FT4", daemon=True).start()
+            Thread(target=self._travail, name="FT8/FT4/FT2", daemon=True).start()
 
     def _vfo(self, frequence: float, mode: str) -> None:
         if self.reglage[1:3] != (frequence, mode):
@@ -151,10 +199,10 @@ class DecodeurFT(Module):
                     reglage, signal, taux, utc = self.travaux.get(timeout=0.2)
                 except Empty:
                     continue
-                if reglage != self.reglage:
+                if reglage != self.reglage or not self.executables[reglage[0]]:
                     continue
                 try:
-                    lignes = decoder(self.executable, Path(dossier), signal, taux, utc, reglage[0])
+                    lignes = decoder(self.executables[reglage[0]], Path(dossier), signal, taux, utc, reglage[0])
                     heure = time.strftime("%H:%M:%S", time.gmtime(utc))
                     bilan = f"{heure} UTC · {len(lignes)} message(s)"
                 except (OSError, subprocess.SubprocessError) as erreur:
@@ -206,7 +254,7 @@ class DecodeurFT(Module):
         self.etat.setWordWrap(True)
         layout.addWidget(self.etat)
         self.dialogue = QDialog(panneau, Qt.WindowType.Window)
-        self.dialogue.setWindowTitle("Décodeur FT8 / FT4 — SDR Modulaire")
+        self.dialogue.setWindowTitle("Décodeur FT8 / FT4 / FT2 — SDR Modulaire")
         self.dialogue.resize(850, 420)
         self.disposition_dialogue = QVBoxLayout(self.dialogue)
         self.dialogue.finished.connect(self._ranger)
@@ -222,8 +270,8 @@ class DecodeurFT(Module):
         self.bande.blockSignals(True)
         self.bande.clear()
         self.bande.addItem("Bande…", None)
-        for nom, ft8, ft4 in BANDES:
-            f = ft8 if mode == "FT8" else ft4
+        for nom, frequences in BANDES:
+            f = frequences.get(mode)
             if f is not None:
                 self.bande.addItem(f"{nom} · {f / 1e6:.{3 if f % 1000 == 0 else 4}f}".replace(".", ","), nom)
         self.bande.blockSignals(False)
@@ -286,6 +334,9 @@ class DecodeurFT(Module):
                     self.zone.appendPlainText("\n".join(lignes))
         if not self.executable:
             statut = "jt9 introuvable. Installez WSJT-X."
+        elif not self.executables[self.reglage[0]]:
+            statut = ("FT2 : jt9 de WSJT-X Improved 3.1 introuvable. Installez WSJT-X Improved, "
+                      "ou placez son jt9 dans ~/.local/lib/wsjtx-improved/.")
         elif self.reglage[2] != "USB":
             statut = "Choisissez une bande : le récepteur passe en USB sur la fréquence d'appel."
         elif time.time_ns() - self.dernier_audio > 1_000_000_000:

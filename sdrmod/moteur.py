@@ -50,6 +50,7 @@ class Moteur(QObject):
         self.taille_fft = 4096
         self.moyennage = 0.5
         self.zoom = 0.0                 # Hz affichés (0 = toute la bande)
+        self.vfo_milieu = False         # portion affichée centrée sur le VFO
         self.zoom_audio = 4000.0        # source audio : spectre de 0 à zoom_audio Hz
         self._vue_centre = 0.0          # centre de la portion affichée, par rapport au centre de la clé
         self._mode_demande: tuple[str, float] | None = None
@@ -252,6 +253,9 @@ class Moteur(QObject):
         audio = np.clip(audio, -1.0, 1.0).astype(np.float32)
 
         self.bus.publier("niveau", niveau)
+        if self.bus.a_des_abonnes("modulation"):        # S-mètre, vue Modulation (comme SDR Web)
+            m = getattr(demod, "modulation", None)
+            self.bus.publier("modulation", dict(m, valeur=0.0) if m and niveau < self.squelch else m)
         self.bus.publier("audio", audio, TAUX_AUDIO)
         self.niveau.emit(niveau)
         if self.sortie:
@@ -274,8 +278,8 @@ class Moteur(QObject):
         self.bus.publier("audio", audio, TAUX_AUDIO)
         self.niveau.emit(niveau)
         if self.sortie and getattr(self.source, "ecoute", True):
-            # IC-7300 : sa sortie USB ignore son squelch ; les haut-parleurs le suivent,
-            # les modules (décodeurs) reçoivent toujours le son
+            # source qui signale un squelch fermé : haut-parleurs coupés, les modules
+            # (décodeurs) reçoivent toujours le son
             ferme = getattr(self.source, "squelch_ferme", None)
             self.sortie.ecrire(audio * (0.0 if ferme else self.volume))
         return audio
@@ -312,6 +316,13 @@ class Moteur(QObject):
         """Portion affichée (Hz par rapport au centre de la clé) quand on zoome, sinon None.
         Elle reste fixe pendant l'accord et se recentre si le VFO approche de son bord."""
         l = self.zoom
+        if self.vfo_milieu:
+            # centrée sur le VFO : 70 % de la bande au plus (la clé est accordée 10 % du taux sous le VFO,
+            # sa raie centrale reste hors du canal) ; jamais au-delà des bords de la bande reçue
+            l = min(l or self.taux, 0.7 * self.taux, 2 * (self.taux / 2 - abs(self.decalage)))
+            if l < 0.02 * self.taux:
+                return None
+            return self.decalage - l / 2, self.decalage + l / 2
         if not l or l >= self.taux:
             self._vue_centre = 0.0
             return None
@@ -325,7 +336,7 @@ class Moteur(QObject):
         vue = self._vue()
         n = self.taille_fft
         if vue:          # zoom : FFT plus longue pour garder le détail (dans la limite d'un bloc)
-            voulu = self.taille_fft * self.taux / self.zoom
+            voulu = self.taille_fft * self.taux / (vue[1] - vue[0])
             while n < voulu and n * 2 <= min(262_144, len(x)):
                 n *= 2
         if self._fenetre is None or len(self._fenetre) != n:

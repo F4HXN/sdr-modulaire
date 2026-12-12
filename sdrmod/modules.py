@@ -71,6 +71,10 @@ class Contexte:
         """Paliers de gain de la clé en dB (liste vide si la source n'en a pas)."""
         return list(self._fenetre.panneau._gains)
 
+    def gain(self) -> float | None:
+        """Gain de la clé en dB, ou None en automatique."""
+        return self._fenetre.reglages.gain
+
     def regler_gain(self, gain: float | None) -> None:
         """Gain en dB (palier le plus proche), ou None pour l'automatique. Thread de l'interface uniquement."""
         p = self._fenetre.panneau
@@ -82,6 +86,29 @@ class Contexte:
         p.gain_auto.setChecked(False)
         p.gain.setValue(min(range(len(p._gains)), key=lambda i: abs(p._gains[i] - gain)))
         p._emettre_gain()
+
+    def ppm(self) -> int:
+        """Correction de fréquence de la clé (ppm) en cours."""
+        return int(self._fenetre.reglages.ppm)
+
+    def regler_ppm(self, ppm: int) -> None:
+        """Change la correction de la clé (ppm), comme le panneau. Thread de l'interface uniquement."""
+        self._fenetre.panneau.ppm.setValue(int(round(ppm)))
+
+    def module(self, nom: str) -> "Module | None":
+        """Instance d'un module actif (par son nom affiché), ou None."""
+        return self._fenetre.modules.actifs.get(nom)
+
+    def activer_module(self, nom: str) -> "Module | None":
+        """Active un module installé (panneau compris) et le renvoie ; None s'il est absent ou
+        n'a pas pu démarrer. Thread de l'interface uniquement."""
+        f = self._fenetre
+        if nom not in f.modules.actifs:
+            if nom not in f.modules.classes:
+                f.modules.decouvrir()
+            if nom not in f.modules.classes or not f.activer_module(nom, silencieux=True):
+                return None
+        return f.modules.actifs.get(nom)
 
     def dossier_donnees(self, nom: str) -> Path:
         d = DOSSIER_CONFIG / "donnees" / nom

@@ -46,14 +46,11 @@ Toujours relancer les trois tests après une modification du DSP ou de l'interfa
 - `sdrmod/sources/` : `Source` (ouvrir, lire, regler_*, gains, infos). `SOURCES` dans
   `__init__.py`. `infos()` alimente le cadre « Matériel » (table `TUNERS` dans rtlsdr_source.py).
   `audio_source.py` : sources de son déjà démodulé (`audio = True`) — « Son du PC » (entrée
-  PipeWire choisie dans le menu Source) et « IC-7300 (serveur) » (parec vers le PC de la radio,
-  TCP 4713). Le moteur passe alors à 48 kHz sans démodulation (`_traiter_audio`, spectre 0–24 kHz).
+  PipeWire choisie dans le menu Source). `autres_sources.py` : « RTL-SDR distante (rtl_tcp) » (IQ 8 bits
+  par TCP 1234, commandes de 5 octets), « Son réseau » (parec vers un autre PC, PipeWire-Pulse TCP 4713) et
+  « Fichier audio » (WAV rejoué à 48 kHz). Source son : le moteur passe à 48 kHz sans démodulation
+  (`_traiter_audio`, spectre 0–24 kHz), fréquence affichée 0 (`FenetrePrincipale.SANS_ACCORD`).
   « Son du PC » ne renvoie pas le son aux haut-parleurs (`ecoute = False`, larsen).
-  IC-7300 en marche : le panneau règle la radio (CI-V par le serveur CAT, en second) —
-  bande passante → filtre 1A 03, squelch → SQL 14 03 (haut-parleurs coupés quand 15 01 dit
-  fermé, modules toujours alimentés), gain RF → 14 02 (en %) ; valeurs relues toutes les 2 s.
-  Pas d'accord à part (`pas_ic7300`, 100 Hz). Après un réglage local, `_suivre_radio` ne relit
-  pas la radio pendant 1,5 s (sinon il défaisait le réglage pas encore parti).
 - `sdrmod/ui/` : `fenetre.py` (fenêtre principale, logique d'accord, docks des modules),
   `vue_spectre.py` (spectre + waterfall, clic/glisser/molette), `afficheur.py`
   (fréquence façon transceiver), `panneau.py` (réglages), `dialogue_modules.py`.
@@ -95,6 +92,6 @@ du catalogue → le recopier dans le site, régénérer et resigner.
 
 ## Pistes
 
-Faites : stéréo + RDS, scanners, ADS-B, capteurs 433, rigctl, SSTV, CW, APRS, FT8/FT4, DMR (données), CTCSS/DTMF, enregistreur IQ, ACARS, fax météo, AIS, convertisseur HF, SDR Web.
-Restent : voix DMR (dsd-fme, appli seule), envoi APRS vers aprs.jerko.fr, WSPR,
+Faites : stéréo + RDS, scanners, ADS-B, capteurs 433, rigctl, SSTV, CW, APRS, FT8/FT4/FT2 (decodeur_ft.py ; FT2 = jt9 de WSJT-X Improved, tests/test_decodeur_ft.py), correction PPM (correction_ppm.py, ctx.ppm/regler_ppm/gain), CTCSS/DTMF, enregistreur IQ, ACARS, fax météo, AIS, convertisseur HF, SDR Web, WSPR (decodeur_wspr.py, wsprd ; tests/test_decodeur_wspr.py), sources rtl_tcp, son réseau et fichier audio.
+Restent : envoi APRS vers aprs.jerko.fr,
 sortie MQTT vers InfluxDB/Grafana, écoute à distance par le web.

@@ -8,13 +8,14 @@
 //   arreter()         : minuteries, fichiers… (les abonnements sont retirés automatiquement)
 // Sujets : "niveau" (dBFS, puis la mesure de modulation du démodulateur, voir dsp.js), "audio" (Float32Array 48 kHz), "iq" (re, im, centre, taux), "vfo" (fréquence, mode).
 // Contexte : frequence(), mode(), reglerFrequence(f), reglerMode(m), taux(), reglerTaux(t) (asynchrone),
+//            couperSon(oui) (son du récepteur coupé tant qu'un module le demande),
 //            gains() (dB), gain() (dB, null = automatique), reglerGain(g) (null = automatique),
 //            lire(clé, défaut), ecrire(clé, valeur).
 // Les rappels du bus doivent rester rapides : on stocke, et une minuterie met l'affichage à jour.
 
 import { FirComplexe, NCO, passeBas, LARGEURS, FFT, MODES } from "./dsp.js?v=20261122-cw";
 import { StereoRds } from "./fm-stereo.js?v=20261122-cw";
-import { DecodeurOOK433, TAUX_CAPTEURS } from "./capteurs433.js";
+import { DecodeurOOK433, TAUX_CAPTEURS } from "./capteurs433.js?v=20261203-auriol";
 import { DemodModeS, Trafic, distanceKm } from "./adsb.js?v=20261122-niveau";
 import { CarteRadar, couleurAltitude, couleurSymbole } from "./carte-adsb.js?v=20261123-ais";
 import { MoteurAIS, CANAUX as CANAUX_AIS, decoderMessage as decoderAIS, octetsVersBits, texteMessage as texteAIS, categorie as categorieAIS, couleurNavire, nomNavire } from "./ais.js?v=20261123-ais";
@@ -23,10 +24,11 @@ import { TAUX_CW, DUREE_FENETRE, DUREE_PAS } from "./cw.js?v=20261122-cw";
 import { DemodAFSK, trameVersTexte, positionAPRS } from "./aprs.js?v=20261122-carteaprs";
 import { enteteWav, iqVersOctets, nomFichier, lireEnteteWav, SourceFichierIQ, LIMITE_WAV } from "./enregistreur-iq.js?v=20261123-iq";
 import { DecodeurFax, STATIONS as STATIONS_FAX, LARGEUR as LARGEUR_FAX, TAUX_FAX, DECALAGE_USB } from "./fax-meteo.js?v=20261123-fax";
-import { MoteurACARS, LISTES as LISTES_ACARS, texteMessage as texteACARS, mhz as mhzACARS } from "./acars.js?v=20261123-acars";
+import { MoteurACARS, LISTES as LISTES_ACARS, texteMessage as texteACARS, mhz as mhzACARS } from "./acars.js?v=20261211-acars-europe";
 import { MoteurTonalites, TAUX_TONALITES, texteCtcss, secondes } from "./tonalites.js?v=20261123-tonalites";
 import { MoteurVumetre, dessiner as dessinerVumetre, frequenceMax, bords as bordsVumetre, BANDES as BANDES_VUMETRE } from "./vumetre.js?v=20261124-vumetre";
-import { DecodeurDMR as MoteurDMR, TAUX_DMR, FID as FID_DMR, SAP as SAP_DMR, nomSlot, texteAppel } from "./dmr.js?v=20261122-dmr";
+import { DecodeurRTTY, REGLAGES as REGLAGES_RTTY, F_MIN as F_MIN_RTTY, F_MAX as F_MAX_RTTY, TAUX as TAUX_RTTY, N_FFT as N_FFT_RTTY } from "./rtty.js?v=20261126-rtty";
+import { MesureEcart, mesure4g, bonne4g, resoudre as resoudrePpm, mediane, fmtPpm, FS_4G, FREQS_4G, DUREE_4G } from "./ppm.js?v=20261210-ppm";
 
 const el = (balise, props = {}, ...enfants) => { const e = Object.assign(document.createElement(balise), props); e.append(...enfants); return e; };
 
@@ -37,16 +39,21 @@ const el = (balise, props = {}, ...enfants) => { const e = Object.assign(documen
  */
 function fenetreFlottante(dialogue, poignee, ctx, cle = "fenetre") {
   const borne = (v, min, max) => Math.max(min, Math.min(max, v));
+  const garderDansEcran = dialogue.classList.contains("adsb-dialogue");
   const placer = (x, y) => {
     const r = dialogue.getBoundingClientRect();
-    dialogue.style.left = `${borne(x, 0, innerWidth - Math.min(r.width, 120))}px`;
-    dialogue.style.top = `${borne(y, 0, innerHeight - 48)}px`;
+    const limiteX = innerWidth - (garderDansEcran ? r.width : Math.min(r.width, 120));
+    const limiteY = innerHeight - (garderDansEcran ? r.height : 48);
+    dialogue.style.left = `${borne(x, 0, limiteX)}px`;
+    dialogue.style.top = `${borne(y, 0, limiteY)}px`;
   };
   const retenir = () => {
     const r = dialogue.getBoundingClientRect();
     ctx.ecrire(cle, { x: Math.round(r.left), y: Math.round(r.top), l: Math.round(r.width), h: Math.round(r.height) });
   };
   poignee.classList.add("poignee");
+  const lecture = ctx.boutonLectureModule?.(dialogue);
+  if (lecture) (poignee.querySelector(".adsb-boutons, .cw-boutons") || poignee).prepend(lecture);
   poignee.addEventListener("pointerdown", e => {
     if (e.button !== 0 || e.target.closest("button, input, select, a")) return;
     const r = dialogue.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top;
@@ -57,14 +64,25 @@ function fenetreFlottante(dialogue, poignee, ctx, cle = "fenetre") {
     e.preventDefault();
   });
   let attente;
-  new ResizeObserver(() => { if (dialogue.open) { clearTimeout(attente); attente = setTimeout(retenir, 300); } }).observe(dialogue);
+  new ResizeObserver(() => {
+    if (!dialogue.open) return;
+    if (garderDansEcran) {
+      const { left, top } = dialogue.getBoundingClientRect();
+      placer(left, top);
+    }
+    clearTimeout(attente);
+    attente = setTimeout(retenir, 300);
+  }).observe(dialogue);
   dialogue.addEventListener("keydown", e => { if (e.key === "Escape") dialogue.close(); });
   return () => {                                   // ouvrir : taille et place retenues, sinon centrée
     const g = ctx.lire(cle, null);
     if (g) { dialogue.style.width = `${Math.min(g.l, innerWidth - 16)}px`; dialogue.style.height = `${Math.min(g.h, innerHeight - 16)}px`; }
+    const x = scrollX, y = scrollY;   // show() donne le focus à la fenêtre : certains navigateurs défilent jusqu'à elle
     dialogue.show();
     const r = dialogue.getBoundingClientRect();
     placer(g ? g.x : (innerWidth - r.width) / 2, g ? g.y : (innerHeight - r.height) / 2);
+    if (scrollX !== x || scrollY !== y) scrollTo(x, y);
+    requestAnimationFrame(() => { if (scrollX !== x || scrollY !== y) scrollTo(x, y); });
   };
 }
 
@@ -98,13 +116,18 @@ function panneauAgrandissable(ctx, { titre: texteTitre, id, contenu, actions, ta
   const ouvrir = fenetreFlottante(dialogue, entete, ctx);
   const attente = el("div", { className: "petit", textContent: attenteTexte });
   const panneau = el("div", {}, contenu, dialogue);
+  // Le contenu part dans la fenêtre : dans la colonne, le module se réduit à son titre et à une ligne d'attente
+  // (la position de la page est remise par fenetreFlottante).
   agrandir.onclick = () => {
-    if (dialogue.open) { fermer.focus(); return; }
+    if (dialogue.open) { fermer.focus({ preventScroll: true }); return; }
     agrandir.remove(); dialogue.append(contenu); panneau.prepend(attente);
-    ouvrir(); if (defiler) defiler.scrollTop = defiler.scrollHeight; fermer.focus();
+    ouvrir(); if (defiler) defiler.scrollTop = defiler.scrollHeight; fermer.focus({ preventScroll: true });
   };
   fermer.onclick = () => dialogue.close();
-  dialogue.addEventListener("close", () => { attente.remove(); actions.append(agrandir); panneau.prepend(contenu); agrandir.focus(); });
+  dialogue.addEventListener("close", () => {
+    attente.remove(); actions.append(agrandir); panneau.prepend(contenu);
+    agrandir.focus({ preventScroll: true });
+  });
   return { panneau, dialogue };
 }
 
@@ -151,6 +174,7 @@ function echelleModulation(m) {
 
 class SMetre {
   static nom = "S-mètre";
+  static lectureVocale = false;
   static description = "Cadran à aiguille et barre de LED : modulation (excursion FM, taux AM, niveau BLU) ou force du signal (points S).";
   demarrer() {
     this.vue = this.ctx.lire("vue", "signal");
@@ -265,6 +289,8 @@ export function lireFrequence(t) {
   if (!(v > 0) || !String(t ?? "").trim()) return null;
   return Math.round(v < 100_000 ? v * 1e6 : v);
 }
+/** Modes d'une mémoire : ceux du récepteur. */
+export const MODES_MEMOIRE = [...MODES];
 /** Mémoire venue d'un fichier (forme de l'application ou de SDR Web) → { nom, f, mode, groupe } ou null. */
 export function normaliserMemoire(m) {
   if (!m || typeof m !== "object") return null;
@@ -272,12 +298,21 @@ export function normaliserMemoire(m) {
   const f = typeof brut === "number" ? (brut > 0 ? Math.round(brut) : null) : typeof brut === "string" ? lireFrequence(brut) : null;
   if (f === null) return null;
   const mode = String(m.mode ?? "NFM").toUpperCase();
-  return { nom: String(m.nom ?? "").trim() || "—", f, mode: MODES.includes(mode) ? mode : "NFM", groupe: String(m.groupe ?? "").trim() };
+  const r = { nom: String(m.nom ?? "").trim() || "—", f, mode: MODES_MEMOIRE.includes(mode) ? mode : "NFM", groupe: String(m.groupe ?? "").trim() };
+  if (m.scan === false) r.scan = false;        // case du scan décochée (cochée par défaut)
+  return r;
+}
+/** Ordre des mémoires : alphabétique sur le nom (« Relais 2 » avant « Relais 10 »), puis par fréquence. */
+const ordreMemoires = (a, b) => a.nom.localeCompare(b.nom, "fr", { numeric: true, sensitivity: "base" }) || a.f - b.f;
+/** Accorde le récepteur sur une mémoire. */
+function rappelerMemoire(ctx, m, centrer = false) {
+  ctx.reglerMode(m.mode); ctx.reglerFrequence(m.f);
+  if (centrer) ctx.centrerSignal?.();
 }
 const champCsv = v => /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
 export function versCsvChirp(liste) {
   const lignes = [COLONNES_CHIRP.join(",")];
-  [...liste].sort((a, b) => a.f - b.f).forEach((m, i) => {
+  [...liste].sort(ordreMemoires).forEach((m, i) => {
     const l = Object.fromEntries(COLONNES_CHIRP.map(c => [c, ""]));
     Object.assign(l, { Location: String(i), Name: m.nom, Frequency: (m.f / 1e6).toFixed(6), Offset: "0.000000", rToneFreq: "88.5",
       cToneFreq: "88.5", DtcsCode: "023", DtcsPolarity: "NN", RxDtcsCode: "023", CrossMode: "Tone->Tone",
@@ -324,54 +359,203 @@ class Memoires {
   static nom = "Mémoires";
   static description = "Fréquences favorites : ajouter, modifier, ranger par groupe, rappeler, sauvegarder dans un fichier.";
   demarrer() {
-    this.liste = this.ctx.lire("liste", MEMOIRES_DEFAUT).map(normaliserMemoire).filter(Boolean).sort((a, b) => a.f - b.f);
+    this.liste = this.ctx.lire("liste", MEMOIRES_DEFAUT).map(normaliserMemoire).filter(Boolean).sort(ordreMemoires);
+    this.ctx.ecrire("liste", this.liste);   // corrections de la lecture gardées
     this.groupe = TOUS_GROUPES; this.recherche = "";
+    this.choisie = null;          // mémoire choisie : son canal reste affiché à côté de la fréquence tant qu'on y est
+    this.nouvelles = new Set();   // mémoires ajoutées depuis l'ouverture du module : surlignées en jaune
+    this.ctx.abonner("vfo", f => { if (this.choisie && Math.round(f) !== this.choisie.f) this.afficherChoisie(null); });
+    // Scan canaux : niveau du signal (dBFS) des dernières secondes ; arrêt à « marge » dB au-dessus du bruit
+    this.marge = this.ctx.lire("marge", 10); this.niveaux = [];
+    this.ctx.abonner("niveau", db => { this.niveaux.push([performance.now(), db]); if (this.niveaux.length > 200) this.niveaux.splice(0, 100); });
+  }
+  niveauDepuis(t) { let m = null; for (const [ti, db] of this.niveaux) if (ti >= t) m = m === null ? db : Math.max(m, db); return m; }
+  /** « CH 05/12 · nom » à côté de la fréquence ; null l'efface. */
+  afficherChoisie(m) {
+    if (!m && !this.choisie) return;
+    this.choisie = m;
+    for (const b of this.ul?.querySelectorAll(".rappel") ?? []) b.classList.toggle("choisie", b.memoire === m);
+    const i = m ? this.liste.indexOf(m) : -1;
+    this.ctx.afficherCanal?.(i >= 0 ? `${this.numero(i)}/${this.liste.length} · ${m.nom}` : null);
+  }
+  arreter() { clearInterval(this.minuterieNiveau); this.arreterScan(); if (this.dialogue?.open) this.dialogue.close(); this.afficherChoisie(null); }
+
+  // ------------------------------------------------------------- Scan
+  basculerScan(type = "canaux") {
+    const deja = this.scan?.type;
+    if (this.scan) this.arreterScan();
+    if (deja === type) return;
+    this.demarrerScanCanaux();
+  }
+  arreterScan() {
+    if (!this.scan) return;
+    clearInterval(this.minuterieScan);
+    this.scan = null;
+    this.majScan();
+  }
+  /** Scan canaux : mémoires cochées, 0,35 s chacune ; arrêt si le niveau dépasse le seuil,
+   *  reprise 3 s après la fin du signal (comme l'ancien Scanner de mémoires). */
+  demarrerScanCanaux() {
+    const cochees = this.liste.filter(m => m.scan !== false && this.affichee(m));
+    if (!cochees.length) { this.avis(`Scan canaux : aucune mémoire cochée${this.groupe !== TOUS_GROUPES ? ` dans le groupe « ${this.groupe} »` : ""}.`, null); return; }
+    this.scan = { type: "canaux", cochees, i: -1, m: null, f: null, etat: "mesure", tAccord: 0, tSilence: null, tours: 1,
+      plancher: new Map(), mesures: [] };   // niveau le plus bas vu sur chaque mémoire ; 20 dernières mesures
+    this.suivantCanal();
+    this.minuterieScan = setInterval(() => this.pasCanaux(), 50);
+    this.majScan();
+  }
+  suivantCanal() {
+    const s = this.scan;
+    s.i = (s.i + 1) % s.cochees.length; if (s.i === 0 && s.m) s.tours++;
+    s.m = s.cochees[s.i];
+    rappelerMemoire(this.ctx, s.m);
+    s.f = Math.round(this.ctx.frequence()); s.tAccord = performance.now(); s.tSilence = null; s.etat = "mesure"; s.entendue = null;
+    this.afficherChoisie(s.m);
+  }
+  /** Bruit de référence d'une mémoire : le plus bas entre son propre minimum et la médiane des dernières
+   *  mesures (presque toutes sans signal) ; null tant qu'on ne sait rien. */
+  bruitScan(m) {
+    const s = this.scan, l = [...s.mesures].sort((a, b) => a - b);
+    const v = [s.plancher.get(m), l.length >= 3 ? l[l.length >> 1] : undefined].filter(x => x !== undefined);
+    return v.length ? Math.min(...v) : null;
+  }
+  pasCanaux() {
+    const s = this.scan;
+    if (!s) return;
+    if (Math.abs(Math.round(this.ctx.frequence()) - s.f) > 1) { this.arreterScan(); this.avis("Scan canaux arrêté : fréquence changée à la main.", null); return; }
+    const maintenant = performance.now();
+    if (s.etat === "mesure") {
+      if (maintenant - s.tAccord < STABILISATION + 350) return;
+      const db = this.niveauDepuis(s.tAccord + STABILISATION);
+      if (db === null) { this.suivantCanal(); return; }
+      const bruit = this.bruitScan(s.m);
+      s.plancher.set(s.m, Math.min(s.plancher.get(s.m) ?? db, db));
+      s.mesures.push(db); if (s.mesures.length > 20) s.mesures.shift();
+      if (bruit !== null && db > bruit + this.marge) { s.etat = "signal"; s.entendue = s.m; s.db = db; s.bruit = bruit; }
+      else this.suivantCanal();
+    } else {
+      const db = this.niveauDepuis(maintenant - 300);
+      if (db !== null) s.db = db;
+      if (db === null) { /* pas de mesure récente */ }
+      else if (db > s.bruit + this.marge - HYSTERESIS) s.tSilence = null;
+      else if (s.tSilence === null) s.tSilence = maintenant;
+      else if (maintenant - s.tSilence >= 3000) this.suivantCanal();
+    }
+    this.majScan();
+  }
+  majScan() {
+    if (!this.bScanC) return;
+    const s = this.scan;
+    const vues = this.liste.filter(m => this.affichee(m));
+    this.bScanC.hidden = !vues.length && s?.type !== "canaux";
+    this.lSeuil.style.display = this.bScanC.hidden ? "none" : "";   // le style de .scanner-reglage passe avant hidden
+    this.bScanC.textContent = s?.type === "canaux" ? "Arrêter le scan" : "Scan canaux";
+    this.bScanC.setAttribute("aria-pressed", String(s?.type === "canaux"));
+    const t = !s ? "" : `${this.groupe !== TOUS_GROUPES ? `[${this.groupe}] ` : ""}Scan canaux : ${s.cochees.length} mémoire(s) · ${(s.m.f / 1e6).toFixed(4)} MHz ${s.m.mode} · ${s.m.nom}`
+        + (s.etat === "signal" ? ` · ● signal ${Math.round(s.db)} dBFS (+${Math.round(s.db - s.bruit)} dB)${s.tSilence === null ? "" : ` · reprise dans ${Math.max(0, 3 - (performance.now() - s.tSilence) / 1000).toFixed(0)} s`}` : ` · tour ${s.tours}`);
+    if (this.lScan.textContent !== t) this.lScan.textContent = t;
+    // La liste suit le scan : mémoire scannée en cyan, signal entendu en vert.
+    const lignes = [];
+    for (const b of this.ul.querySelectorAll(".rappel")) {
+      const ici = !!s && b.memoire === s.m;
+      b.classList.toggle("scan-en-cours", ici);
+      b.classList.toggle("scan-actif", !!s?.entendue && b.memoire === s.entendue);
+      if (ici) lignes.push(b.parentElement);
+    }
+    const actif = this.ul.querySelector(".rappel.scan-actif")?.parentElement;
+    const groupe = actif ? [actif] : lignes;
+    const vue = `${s?.f}/${s?.m?.nom}/${s?.entendue?.nom}`;
+    if (s && groupe.length && s.vue !== vue) {
+      s.vue = vue;
+      // la liste seule défile (pas la page) pour montrer les lignes de la fréquence écoutée
+      const ul = this.ul, haut = groupe[0].offsetTop, bas = groupe.at(-1).offsetTop + groupe.at(-1).offsetHeight;
+      if (haut < ul.scrollTop || bas > ul.scrollTop + ul.clientHeight)
+        ul.scrollTo({ top: bas - haut > ul.clientHeight ? haut : haut - (ul.clientHeight - (bas - haut)) / 2, behavior: "smooth" });
+    }
   }
   groupes() { return [...new Set(this.liste.map(m => m.groupe).filter(Boolean))].sort((a, b) => a.localeCompare(b, "fr")); }
   creerPanneau() {
     const cherche = el("input", { type: "search", placeholder: "Rechercher…", className: "mem-recherche" });
-    cherche.oninput = () => { this.recherche = cherche.value; this.remplir(); };
+    const relancer = () => { const type = this.scan?.type; if (type) { this.arreterScan(); this.basculerScan(type); } };
+    cherche.oninput = () => { this.recherche = cherche.value; this.remplir(); relancer(); };
     this.choixGroupe = el("select", { className: "mem-groupe", title: "N'afficher qu'un groupe" });
-    this.choixGroupe.onchange = () => { this.groupe = this.choixGroupe.value; this.remplir(); };
+    this.choixGroupe.onchange = () => { this.groupe = this.choixGroupe.value; this.remplir(); relancer(); };
     this.ul = el("ul", { className: "memoires" });
     const bouton = (texte, titre, action) => { const b = el("button", { type: "button", textContent: texte, title: titre }); b.onclick = action; return b; };
     this.fichier = el("input", { type: "file", accept: ".csv,.json,text/csv,application/json", hidden: true });
-    this.fichier.onchange = async () => {
-      const f = this.fichier.files[0]; this.fichier.value = ""; if (!f) return;
-      const r = this.importerTexte(await f.text());
-      this.etat.textContent = r ? `${r[0]} mémoire(s) ajoutée(s) depuis ${f.name}${r[1] ? `, ${r[1]} déjà présente(s)` : ""}` : `Aucune mémoire reconnue dans ${f.name}.`;
+    this.fichier.onchange = () => {
+      const f = this.fichier.files[0]; this.fichier.value = "";
+      if (f) this.importerFichier(f);
     };
     this.etat = el("div", { className: "petit" });
+    this.lAvis = el("div", { className: "mem-avis", role: "status" });
+    this.lAvis.style.cssText = "font-weight: 600; font-size: .85rem; margin-top: 4px; overflow-wrap: anywhere;";
+    this.lScan = el("div", { className: "petit mem-scan", role: "status" });
+    const vSeuil = el("span", { className: "petit", textContent: `${this.marge} dB` });
+    const cSeuil = el("input", { type: "range", min: 3, max: 30, step: 1, value: this.marge, ariaLabel: "Marge du scan canaux au-dessus du bruit" });
+    cSeuil.oninput = () => { this.marge = Number(cSeuil.value); vSeuil.textContent = `${this.marge} dB`; this.ctx.ecrire("marge", this.marge); };
+    this.lSeuil = el("label", { className: "scanner-reglage", title: "Le scan canaux s'arrête quand le niveau dépasse le bruit mesuré de cette marge : plus petite = plus sensible" },
+      el("span", { textContent: "Marge" }), cSeuil, vSeuil);
+    this.lNiveau = el("span", { className: "petit" });
+    this.lSeuil.append(this.lNiveau);
+    this.minuterieNiveau = setInterval(() => {   // niveau actuel, pour régler le seuil
+      const db = this.niveauDepuis(performance.now() - 500), b = this.scan?.type === "canaux" ? this.bruitScan(this.scan.m) : null;
+      const t = db === null ? "" : ` (niveau ${Math.round(db)}${b === null ? "" : `, bruit ${Math.round(b)}`} dBFS)`;
+      if (this.lNiveau.textContent !== t) this.lNiveau.textContent = t;
+    }, 500);
     this.remplir();
-    return el("div", {},
-      el("div", { className: "scanner-choix" }, cherche, this.choixGroupe), this.ul,
-      el("div", { className: "scanner-boutons" },
-        bouton("Ajouter", "Mémoriser la fréquence et le mode actuels", () => this.editer(null)),
-        bouton("Sauvegarder…", "Télécharger les mémoires : CSV compatible CHIRP", () => this.exporter("csv")),
-        bouton("JSON", "Télécharger les mémoires en JSON (même format que l'application)", () => this.exporter("json")),
-        bouton("Importer…", "Ajouter des mémoires depuis un fichier CSV (CHIRP) ou JSON", () => this.fichier.click())),
-      this.fichier, this.etat);
+    const actions = el("div", { className: "scanner-boutons" },
+      bouton("Ajouter", "Mémoriser la fréquence et le mode actuels", () => this.editer(null)),
+      this.bScanC = bouton("Scan canaux", "Parcourir les mémoires cochées : arrêt sur un signal au-dessus du seuil, reprise 3 s après", () => this.basculerScan("canaux")),
+      bouton("Sauvegarder…", "Enregistrer les mémoires en CSV compatible CHIRP, dans le dossier de votre choix", () => this.exporter("csv")),
+      bouton("JSON…", "Enregistrer les mémoires en JSON (même format que SDR Modulaire), dans le dossier de votre choix", () => this.exporter("json")),
+      bouton("Importer…", "Ajouter des mémoires depuis un fichier CSV (CHIRP) ou JSON", () => this.choisirFichier()));
+    this.remplir();   // les boutons de scan existent maintenant : visibles selon les mémoires
+    const contenu = el("div", { className: "cw-contenu" },
+      el("div", { className: "scanner-choix" }, cherche, this.choixGroupe), this.ul, actions, this.lSeuil, this.lScan, this.fichier, this.lAvis, this.etat);
+    const { panneau, dialogue } = panneauAgrandissable(this.ctx, { titre: Memoires.nom, id: "memoires-titre", contenu, actions,
+      tailleDefaut: 1, attenteTexte: "Mémoires affichées dans la fenêtre agrandie." });
+    this.dialogue = dialogue;
+    return panneau;
+  }
+  /** Mémoire affichée (groupe choisi et recherche) : les scans ne parcourent que celles-là. */
+  affichee(m) {
+    const q = this.recherche.trim().toLowerCase().replace(",", ".");
+    if (this.groupe !== TOUS_GROUPES && m.groupe !== this.groupe) return false;
+    return !q || `${m.nom} ${(m.f / 1e6).toFixed(6)} ${m.groupe} ${m.mode}`.toLowerCase().includes(q);
   }
   numero(i) { return `CH ${String(i + 1).padStart(String(this.liste.length).length, "0")}`; }
   remplir() {
     const groupes = [TOUS_GROUPES, ...this.groupes()];
     if (!groupes.includes(this.groupe)) this.groupe = TOUS_GROUPES;
     this.choixGroupe.replaceChildren(...groupes.map(g => new Option(g, g, false, g === this.groupe)));
-    const q = this.recherche.trim().toLowerCase().replace(",", ".");
     let n = 0;
     this.ul.replaceChildren(...this.liste.flatMap((m, i) => {
-      if (this.groupe !== TOUS_GROUPES && m.groupe !== this.groupe) return [];
-      if (q && !`${m.nom} ${(m.f / 1e6).toFixed(6)} ${m.groupe} ${m.mode}`.toLowerCase().includes(q)) return [];
+      if (!this.affichee(m)) return [];
       n++;
       const b = el("button", { type: "button", className: "rappel", title: `Écouter${m.groupe ? ` · groupe ${m.groupe}` : ""}`,
         textContent: `${this.numero(i)} ${(m.f / 1e6).toFixed(4)} ${m.mode} · ${m.nom}` });
-      b.onclick = () => { this.ctx.reglerMode(m.mode); this.ctx.reglerFrequence(m.f); };
+      b.memoire = m;
+      b.classList.toggle("choisie", m === this.choisie);
+      if (this.nouvelles.has(m)) { b.classList.add("nouvelle"); b.title += " · ajoutée à l'instant"; }
+      b.onclick = () => { this.arreterScan(); rappelerMemoire(this.ctx, m, true); this.afficherChoisie(m); };
+      // Case du scan (cochée par défaut).
+      const quel = "Scan canaux";
+      const c = el("input", { type: "checkbox", className: "mem-scan-case", checked: m.scan !== false,
+        title: `Comprise dans le ${quel}`, ariaLabel: `${quel} : ${m.nom}` });
+      c.onchange = () => {
+        if (c.checked) delete m.scan; else m.scan = false;
+        this.ctx.ecrire("liste", this.liste);
+        const type = this.scan?.type;
+        if (type) { this.arreterScan(); this.basculerScan(type); }   // le scan reprend avec les cases à jour
+      };
       const e = el("button", { type: "button", className: "suppr", textContent: "✎", title: "Modifier" }); e.onclick = () => this.editer(m);
       const x = el("button", { type: "button", className: "suppr", textContent: "×", title: "Supprimer" });
       x.onclick = () => { if (confirm(`Supprimer « ${m.nom} » (${(m.f / 1e6).toFixed(4)} MHz) ?`)) { this.liste = this.liste.filter(y => y !== m); this.sauver(); } };
-      return [el("li", {}, b, e, x)];
+      return [el("li", {}, c, b, e, x)];
     }));
     this.etat.textContent = `${n} / ${this.liste.length} mémoire(s) · enregistrées automatiquement dans ce navigateur`;
+    this.majScan?.();
   }
   /** Boîte d'ajout (m = null : fréquence actuelle) ou de modification. */
   editer(m) {
@@ -379,7 +563,7 @@ class Memoires {
     const mhz = f => (f / 1e6).toFixed(6).replace(/\.?0+$/, "");
     const nom = el("input", { type: "text", value: ancien.nom, placeholder: "ex. Relais R2" });
     const freq = el("input", { type: "text", value: mhz(ancien.f), inputMode: "decimal", placeholder: "MHz, ex. 145.500" });
-    const mode = el("select", {}, ...MODES.map(x => new Option(x, x, false, x === ancien.mode)));
+    const mode = el("select", {}, ...MODES_MEMOIRE.map(x => new Option(x, x, false, x === ancien.mode)));
     const liste = el("datalist", { id: "mem-groupes" }, ...this.groupes().map(g => new Option(g)));
     const groupe = el("input", { type: "text", value: ancien.groupe, placeholder: "aucun (ex. Relais, Aviation…)" }); groupe.setAttribute("list", "mem-groupes");
     const actuelle = el("button", { type: "button", textContent: "Fréquence actuelle", title: "Reprendre la fréquence et le mode du récepteur" });
@@ -388,41 +572,112 @@ class Memoires {
     const ok = el("button", { type: "submit", textContent: "OK" }), annuler = el("button", { type: "button", textContent: "Annuler" });
     const ligne = (titre, ...c) => el("label", {}, el("span", { textContent: titre }), ...c);
     const d = el("dialog", { className: "mem-dialogue" }, el("form", { method: "dialog" },
-      el("h2", { textContent: m ? "Modifier la mémoire" : "Nouvelle mémoire" }),
+      el("header", { className: "mem-entete" }, el("h2", { textContent: m ? "Modifier la mémoire" : "Nouvelle mémoire" })),
       ligne("Nom", nom), ligne("MHz", freq, actuelle), ligne("Mode", mode), ligne("Groupe", groupe, liste), erreur,
       el("div", { className: "scanner-boutons mem-actions" }, annuler, ok)));
+    d.querySelector("header").append(this.ctx.boutonLectureModule(d));
     annuler.onclick = () => d.close();
     d.querySelector("form").onsubmit = e => {
       const f = lireFrequence(freq.value);
       if (f === null) { e.preventDefault(); erreur.textContent = "Fréquence illisible : en MHz, par exemple 145.500"; freq.focus(); return; }
-      const nouveau = { nom: nom.value.trim() || "—", f, mode: mode.value, groupe: groupe.value.trim() };
+      const nouveau = normaliserMemoire({ nom: nom.value, f, mode: mode.value, groupe: groupe.value, scan: m?.scan });
       this.liste = m ? this.liste.map(y => y === m ? nouveau : y) : [...this.liste, nouveau];
+      if (!m) this.nouvelles.add(nouveau);
+      else if (this.nouvelles.delete(m)) this.nouvelles.add(nouveau);
+      if (m && this.choisie === m) this.choisie = nouveau;
       this.sauver();
+      if (!m) { this.montrer(nouveau); this.avis(`✓ Mémoire ajoutée : ${nouveau.nom} (surlignée en jaune dans la liste).`, true); }
     };
     d.addEventListener("close", () => d.remove());
     document.body.append(d); d.showModal(); nom.focus(); nom.select();
     return d;
   }
-  exporter(format) {
+  /** Message bien visible sous les boutons : ok = true (vert), false (rouge), null (jaune, sans gravité). */
+  avis(texte, ok) {
+    this.lAvis.textContent = texte;
+    this.lAvis.style.color = ok === true ? "var(--vert)" : ok === false ? "#ff7a7a" : "var(--jaune)";
+  }
+  /** Enregistre les mémoires : dans le dossier choisi (Chrome, Edge sur ordinateur ; le dernier dossier est
+   *  retenu), sinon dans Téléchargements. */
+  async exporter(format) {
     const contenu = format === "json"
       ? JSON.stringify(this.liste.map(m => ({ nom: m.nom, frequence: m.f, mode: m.mode, groupe: m.groupe })), null, 2)
       : versCsvChirp(this.liste);
-    const a = el("a", { href: URL.createObjectURL(new Blob([contenu], { type: format === "json" ? "application/json" : "text/csv" })), download: `memoires.${format}` });
-    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    this.etat.textContent = `${this.liste.length} mémoire(s) sauvegardée(s) dans memoires.${format}`;
+    const t = new Date(), deux = v => String(v).padStart(2, "0");   // date et heure locales dans le nom : une sauvegarde n'écrase pas la précédente
+    const date = `${t.getFullYear()}-${deux(t.getMonth() + 1)}-${deux(t.getDate())}_${deux(t.getHours())}h${deux(t.getMinutes())}`;
+    const type = format === "json" ? "application/json" : "text/csv", nom = `memoires_${date}.${format}`, n = this.liste.length;
+    if (window.showSaveFilePicker) {
+      try {
+        const h = await showSaveFilePicker({ id: "sdr-web-memoires", startIn: "documents", suggestedName: nom,
+          types: [{ description: format === "json" ? "Mémoires (JSON)" : "Mémoires (CSV compatible CHIRP)", accept: { [type]: [`.${format}`] } }] });
+        const w = await h.createWritable(); await w.write(contenu); await w.close();
+        this.avis(`✓ Sauvegarde réussie : ${n} mémoire(s) dans ${h.name}.`, true);
+        return;
+      } catch (e) {
+        if (e.name === "AbortError") { this.avis("Sauvegarde annulée.", null); return; }
+        // autre refus : téléchargement ci-dessous
+      }
+    }
+    const a = el("a", { href: URL.createObjectURL(new Blob([contenu], { type })), download: nom });
+    a.style.display = "none"; document.body.append(a); a.click();
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(a.href); }, 60_000);   // Brave lit le fichier après coup : lien gardé une minute
+    this.avis(`✓ Sauvegarde réussie : ${n} mémoire(s) dans ${nom}, dossier Téléchargements (ce navigateur ne permet pas de choisir le dossier).`, true);
   }
-  /** Ajoute les mémoires d'un fichier JSON ou CSV, sans doublon (fréquence + mode) : [ajoutées, doublons], ou null. */
+  /** Fichier à importer : sélecteur qui s'ouvre dans le dernier dossier utilisé, sinon celui du navigateur. */
+  async choisirFichier() {
+    if (!window.showOpenFilePicker) { this.fichier.click(); return; }
+    try {
+      const [h] = await showOpenFilePicker({ id: "sdr-web-memoires", startIn: "documents",
+        types: [{ description: "Mémoires (CSV ou JSON)", accept: { "text/csv": [".csv"], "application/json": [".json"] } }] });
+      this.importerFichier(await h.getFile());
+    } catch (e) {
+      if (e.name !== "AbortError") this.fichier.click();
+    }
+  }
+  async importerFichier(f) {
+    let r;
+    try { r = this.importerTexte(await f.text()); }
+    catch (e) { this.avis(`✗ Import impossible : ${f.name} n'a pas pu être lu (${e.message}).`, false); return; }
+    if (!r) this.avis(`✗ Import échoué : aucune mémoire reconnue dans ${f.name}. Il faut un CSV (CHIRP, ou colonnes Nom et Fréquence) ou un JSON de SDR Web ou de SDR Modulaire.`, false);
+    else if (!r[0] && !r[1]) this.avis(`Rien de nouveau : les ${r[2]} mémoire(s) de ${f.name} sont déjà dans la liste, à l'identique.`, null);
+    else this.avis(`✓ Import réussi depuis ${f.name} : ${[r[0] && `${r[0]} ajoutée(s), surlignée(s) en jaune`, `${r[1]} mise(s) à jour`, r[2] && `${r[2]} inchangée(s)`].filter(Boolean).join(", ")}.`, true);
+  }
+  /** Ajoute les mémoires d'un fichier JSON ou CSV, une mémoire déjà là (fréquence + mode) est remplacée : [ajoutées, mises à jour, inchangées], ou null. */
   importerTexte(texte) {
     let liste = [];
     if (texte.trimStart().startsWith("[")) { try { liste = JSON.parse(texte).map(normaliserMemoire).filter(Boolean); } catch { liste = []; } }
     else liste = depuisCsv(texte);
     if (!liste.length) return null;
-    const connues = new Set(this.liste.map(m => `${m.f}/${m.mode}`)), nouvelles = [];
-    for (const m of liste) if (!connues.has(`${m.f}/${m.mode}`)) { connues.add(`${m.f}/${m.mode}`); nouvelles.push(m); }
-    this.liste.push(...nouvelles); this.sauver();
-    return [nouvelles.length, liste.length - nouvelles.length];
+    // Chaque mémoire du fichier remplace au plus UNE mémoire de la liste : même fréquence et même mode,
+    // de préférence identique, sinon du même nom, sinon la première libre. Plusieurs mémoires sur la même
+    // fréquence (noms différents…) sont donc toutes gardées.
+    const cle = m => `${m.f}/${m.mode}`, json = m => JSON.stringify({ ...m, scan: undefined });   // la case du scan ne compte pas
+    const prises = new Set();
+    let ajoutees = 0, majs = 0, pareilles = 0;
+    for (const m of liste) {
+      const libres = this.liste.map((x, i) => i).filter(i => !prises.has(i) && cle(this.liste[i]) === cle(m));
+      const i = libres.find(i => json(this.liste[i]) === json(m)) ?? libres.find(i => this.liste[i].nom === m.nom)
+        ?? libres.find(i => !liste.some(y => y !== m && json(y) === json(this.liste[i])));
+      if (i === undefined) { prises.add(this.liste.length); this.liste.push(m); this.nouvelles.add(m); ajoutees++; }
+      else {
+        prises.add(i);
+        if (json(this.liste[i]) === json(m)) pareilles++;
+        else { this.liste[i] = m.scan === undefined && this.liste[i].scan === false ? { ...m, scan: false } : m; majs++; }
+      }
+    }
+    this.sauver();
+    if (ajoutees) this.montrer(this.liste.find(x => this.nouvelles.has(x) && liste.includes(x)));
+    return [ajoutees, majs, pareilles];
   }
-  sauver() { this.liste.sort((a, b) => a.f - b.f); this.ctx.ecrire("liste", this.liste); this.remplir(); }
+  /** Fait défiler la liste seule (pas la page) jusqu'à la mémoire m. */
+  montrer(m) {
+    const li = [...this.ul.querySelectorAll(".rappel")].find(b => b.memoire === m)?.parentElement;
+    if (!li) return;
+    const ul = this.ul;
+    if (li.offsetTop < ul.scrollTop || li.offsetTop + li.offsetHeight > ul.scrollTop + ul.clientHeight)
+      ul.scrollTo({ top: li.offsetTop - (ul.clientHeight - li.offsetHeight) / 2, behavior: "smooth" });
+  }
+  sauver() { this.arreterScan(); this.liste.sort(ordreMemoires); this.ctx.ecrire("liste", this.liste); this.remplir(); }
 }
 
 class Enregistreur {
@@ -476,43 +731,109 @@ class Journal {
 
 const FREQUENCE_CAPTEURS = 433_920_000;
 const BANDE_CAPTEURS = 45_000;
+// rtl_433 en WebAssembly (worker) : 240 kHz, ±100 kHz autour de 433,92 MHz (les sondes dérivent)
+const TAUX_RTL433 = 240_000, BANDE_RTL433 = 100_000, BLOC_RTL433 = 24_000;
+const CHAMPS_CACHES = new Set(["time", "model", "mod", "freq", "freq1", "freq2", "rssi", "snr", "noise"]);
 
 class Capteurs433 {
   static nom = "Capteurs 433 MHz";
-  static description = "Sondes Nexus-T, Nexus-TH et Rubicson sur 433,92 MHz.";
+  static description = "Tout ce que reconnaît rtl_433 sur 433,92 MHz (sondes, télécommandes, détecteurs…), par rtl_433 compilé en WebAssembly.";
 
   demarrer() {
     this.derniersIQ = -Infinity;
     this.capteurs = new Map();
+    this.lancerRtl433();
     this.ctx.abonner("iq", (re, im, centre, taux) => this.recevoir(re, im, centre, taux));
+  }
+
+  lancerRtl433() {
+    this.etatRtl433 = "chargement";
+    try {
+      this.fil = new Worker(new URL("./rtl433-worker.js?v=20261203-wasm", import.meta.url));
+    } catch (e) {
+      this.etatRtl433 = "erreur";
+      this.erreurRtl433 = String(e);
+      return;
+    }
+    this.fil.onmessage = ({ data }) => {
+      if (data.pret !== undefined) {
+        this.etatRtl433 = "pret";
+        this.decodeursRtl433 = data.pret;
+      } else if (data.erreur) {
+        this.abandonnerRtl433(data.erreur);
+      } else if (data.trame) {
+        this.ajouter(data.trame);
+      }
+    };
+    this.fil.onerror = e => this.abandonnerRtl433(e.message || "worker introuvable");
+  }
+
+  // WebAssembly refusé ou absent : on garde le décodeur JavaScript (Nexus, Rubicson, Auriol).
+  abandonnerRtl433(raison) {
+    this.etatRtl433 = "erreur";
+    this.erreurRtl433 = raison;
+    this.fil?.terminate();
+    this.fil = null;
+    this.decodeur = null;
+  }
+
+  // Une trame rtl_433 (ou une mesure du décodeur JavaScript, mise au même format).
+  ajouter(trame) {
+    const cle = [trame.model, trame.id ?? trame.house_id ?? "", trame.channel ?? ""].join("/");
+    const texte = Object.entries(trame).filter(([k]) => !CHAMPS_CACHES.has(k)).map(([k, v]) => `${k} : ${v}`).join(" · ");
+    const maintenant = performance.now();
+    const ancien = this.capteurs.get(cle);
+    // la même trame répétée dans une salve (Auriol ×10, télécommandes ×7) ne fait qu'une ligne
+    const n = ancien && ancien.texte === texte && maintenant - ancien.instant < 3000 ? ancien.n + 1 : 1;
+    this.capteurs.delete(cle);
+    this.capteurs.set(cle, { modele: trame.model, texte, n, instant: maintenant, heure: n > 1 ? ancien.heure : new Date().toLocaleTimeString("fr-FR") });
+    if (this.capteurs.size > 100) this.capteurs.delete(this.capteurs.keys().next().value);
+    this.actualiser = true;
   }
 
   recevoir(re, im, centre, taux) {
     const maintenant = performance.now();
     const decalage = FREQUENCE_CAPTEURS - centre;
-    this.couvert = Math.abs(decalage) + BANDE_CAPTEURS < 0.45 * taux;
+    const rtl433 = this.etatRtl433 !== "erreur";
+    const bande = rtl433 ? BANDE_RTL433 : BANDE_CAPTEURS;
+    this.couvert = Math.abs(decalage) + bande < 0.45 * taux;
     const interrompu = maintenant - this.derniersIQ > 1000;
     this.derniersIQ = maintenant;
     if (!this.couvert) {
-      this.decodeur = null;
+      this.filtre = null;
       return;
     }
-    if (!this.decodeur || interrompu || centre !== this.centre || taux !== this.taux) {
+    const sortie = rtl433 ? TAUX_RTL433 : TAUX_CAPTEURS;
+    if (!this.filtre || interrompu || centre !== this.centre || taux !== this.taux || this.sortie !== sortie) {
       this.centre = centre;
       this.taux = taux;
+      this.sortie = sortie;
       this.nco = new NCO(taux);
       this.nco.freq = decalage;
-      const facteur = taux / TAUX_CAPTEURS;
-      this.filtre = new FirComplexe(passeBas(taux, BANDE_CAPTEURS, facteur * 12 + 1), facteur);
-      this.decodeur = new DecodeurOOK433(mesure => {
-        const cle = `${mesure.modele}/${mesure.identifiant}/${mesure.canal}`;
-        this.capteurs.delete(cle);
-        this.capteurs.set(cle, { ...mesure, heure: new Date().toLocaleTimeString("fr-FR") });
-        if (this.capteurs.size > 100) this.capteurs.delete(this.capteurs.keys().next().value);
-        this.actualiser = true;
-      });
+      const facteur = Math.round(taux / sortie);
+      this.filtre = new FirComplexe(passeBas(taux, bande, facteur * (rtl433 ? 10 : 12) + 1), facteur);
+      this.cu8 = new Uint8Array(2 * BLOC_RTL433);
+      this.remplis = 0;
+      this.decodeur = rtl433 ? null : new DecodeurOOK433(m => this.ajouter({
+        model: m.modele, id: m.identifiant, channel: m.canal, battery_ok: Number(m.pile),
+        temperature_C: m.temperature, ...(m.humidite === null ? {} : { humidity: m.humidite }),
+      }));
     }
-    this.decodeur.traiter(...this.filtre.traiter(...this.nco.melanger(re, im)));
+    const [fr, fi] = this.filtre.traiter(...this.nco.melanger(re, im));
+    if (!rtl433) {
+      this.decodeur.traiter(fr, fi);
+      return;
+    }
+    // retour aux octets de la clé (CU8 : (octet - 127,4) / 128), par blocs de 0,1 s vers le worker
+    for (let k = 0; k < fr.length; k++) {
+      this.cu8[this.remplis++] = Math.max(0, Math.min(255, Math.round(fr[k] * 128 + 127.4)));
+      this.cu8[this.remplis++] = Math.max(0, Math.min(255, Math.round(fi[k] * 128 + 127.4)));
+      if (this.remplis === this.cu8.length) {
+        this.fil?.postMessage({ iq: this.cu8 }, [this.cu8.buffer]);
+        this.cu8 = new Uint8Array(2 * BLOC_RTL433);
+        this.remplis = 0;
+      }
+    }
   }
 
   creerPanneau() {
@@ -523,22 +844,22 @@ class Capteurs433 {
     };
     const statut = el("div", { className: "petit", textContent: "En attente de la clé RTL-SDR." });
     const liste = el("ul", { className: "journal" });
-    const temperature = new Intl.NumberFormat("fr-FR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
     this.minuterie = setInterval(() => {
       if (performance.now() - this.derniersIQ > 1000) {
         statut.textContent = "En attente des échantillons du récepteur.";
       } else if (!this.couvert) {
         statut.textContent = "433,92 MHz hors de la bande reçue. Cliquez sur Accorder.";
+      } else if (this.etatRtl433 === "pret") {
+        statut.textContent = `Écoute de 433,92 MHz par rtl_433 (${this.decodeursRtl433} décodeurs).`;
+      } else if (this.etatRtl433 === "chargement") {
+        statut.textContent = "Chargement de rtl_433 (WebAssembly)…";
       } else {
-        statut.textContent = "Écoute de 433,92 MHz";
+        statut.textContent = `Écoute de 433,92 MHz (décodeur simplifié : rtl_433 indisponible, ${this.erreurRtl433}).`;
       }
       if (!this.actualiser) return;
       this.actualiser = false;
-      liste.replaceChildren(...Array.from(this.capteurs.values()).reverse().map(m => {
-        const humidite = m.humidite === null ? "" : ` · ${m.humidite} %`;
-        const pile = m.pile ? "pile OK" : "pile faible";
-        return el("li", { textContent: `${m.heure} · ${m.modele} #${m.identifiant}, canal ${m.canal} · ${temperature.format(m.temperature)} °C${humidite} · ${pile}` });
-      }));
+      liste.replaceChildren(...Array.from(this.capteurs.values()).reverse().map(m =>
+        el("li", { textContent: `${m.heure}${m.n > 1 ? ` ×${m.n}` : ""} · ${m.modele} · ${m.texte}` })));
     }, 150);
     const contenu = el("div", { className: "capteurs-contenu" }, accorder, statut, liste);
     const agrandir = el("button", { type: "button", textContent: "Agrandir", className: "capteurs-agrandir" });
@@ -550,18 +871,19 @@ class Capteurs433 {
     dialogue.setAttribute("aria-labelledby", titre.id);
     const ouvrir = fenetreFlottante(dialogue, entete, this.ctx);
     const panneau = el("div", {}, contenu, agrandir, dialogue);
+    const attente = el("div", { className: "petit", textContent: "Capteurs affichés dans la fenêtre agrandie." });
     agrandir.onclick = () => {
-      if (dialogue.open) { fermer.focus(); return; }
+      if (dialogue.open) { fermer.focus({ preventScroll: true }); return; }
       dialogue.append(contenu);
-      agrandir.textContent = "Fenêtre ouverte";
+      agrandir.textContent = "Fenêtre ouverte"; panneau.prepend(attente);
       ouvrir();
-      fermer.focus();
+      fermer.focus({ preventScroll: true });
     };
     fermer.onclick = () => dialogue.close();
     dialogue.addEventListener("close", () => {
-      panneau.prepend(contenu);
+      panneau.prepend(contenu); attente.remove();
       agrandir.textContent = "Agrandir";
-      agrandir.focus();
+      agrandir.focus({ preventScroll: true });
     });
     this.dialogue = dialogue;
     return panneau;
@@ -570,11 +892,14 @@ class Capteurs433 {
   arreter() {
     clearInterval(this.minuterie);
     this.dialogue?.close();
+    this.fil?.terminate();
+    this.fil = null;
   }
 }
 
 class ModuleStereoRds {
   static nom = "Stéréo et RDS en FM";
+  static lectureVocale = false;
   static description = "Séparation gauche/droite en WFM, nom de la station et radiotexte.";
 
   demarrer() {
@@ -644,6 +969,9 @@ class ADSB {
 
   demarrer() {
     this.trafic = new Trafic();
+    this.avionsAnnonces = null;
+    this.avionsEnAttente = new Map();
+    this.commandesAnnonces = [];
     this.trafic.station = this.ctx.lire("station", null);
     this.derniersIQ = -Infinity; this.etat = "attente"; this.messages = 0; this.debit = 0;
     this.echantillons = 0; this.tauxRecu = 0;
@@ -655,23 +983,92 @@ class ADSB {
       if (Math.abs(FREQUENCE_ADSB - centre) > 0.3 * taux) { this.etat = "hors"; this.demod = null; return; }
       this.etat = "ecoute";
       if (!this.demod || interrompu || taux !== this.demod.taux) {
-        this.demod = new DemodModeS(taux, o => { this.trafic.recevoir(o); this.messages++; });
+        this.demod = new DemodModeS(taux, o => this.recevoirAvion(o));
       }
       this.demod.traiter(re, im);
     });
+  }
+
+  recevoirAvion(octets) {
+    const avion = this.trafic.recevoir(octets);
+    this.messages++;
+    if (this.avionsAnnonces && avion.messages === 1 && !this.avionsAnnonces.has(avion.icao)) {
+      this.avionsAnnonces.add(avion.icao);
+      this.avionsEnAttente.set(avion.icao, avion.vu + 2500);
+    }
+  }
+
+  annoncerNouveauxAvions(maintenant = Date.now()) {
+    for (const [icao, echeance] of this.avionsEnAttente) {
+      if (maintenant < echeance) continue;
+      this.avionsEnAttente.delete(icao);
+      const avion = this.trafic.avions.get(icao);
+      if (avion) this.ctx.annoncerAvion(avion);
+    }
+  }
+
+  arreterAnnonces() {
+    this.avionsAnnonces = null;
+    this.avionsEnAttente.clear();
+    this.ctx.arreterAnnonces();
+    for (const { bouton } of this.commandesAnnonces) bouton.setAttribute("aria-pressed", "false");
+  }
+
+  actualiserVoix(active) {
+    for (const { commande } of this.commandesAnnonces) commande.hidden = !active;
+    if (!active) this.arreterAnnonces();
+  }
+
+  creerCommandeAnnonces() {
+    const bouton = el("button", {
+      type: "button", className: "adsb-annonces", textContent: "🔊 Nouveaux avions",
+      title: "Annoncer les avions détectés après l’activation",
+    });
+    bouton.setAttribute("aria-pressed", String(!!this.avionsAnnonces));
+    const info = el("span", { className: "petit", role: "status" });
+    const commande = el("span", { className: "adsb-commande-voix voix-ignorer", hidden: !this.ctx.voixActive() }, bouton, info);
+    this.commandesAnnonces.push({ commande, bouton, info });
+    bouton.onclick = async () => {
+      if (this.avionsAnnonces) { this.arreterAnnonces(); return; }
+      const session = new Set(this.trafic.avions.keys());
+      this.avionsAnnonces = session;
+      for (const controle of this.commandesAnnonces) {
+        controle.bouton.setAttribute("aria-pressed", "true");
+        controle.info.textContent = "";
+      }
+      try { await this.ctx.preparerAnnonces(); }
+      catch {
+        if (this.avionsAnnonces === session) {
+          this.arreterAnnonces();
+          info.textContent = "Annonces des nouveaux avions indisponibles.";
+        }
+      }
+    };
+    return commande;
   }
 
   creerPanneau() {
     const accorder = el("button", { type: "button", textContent: "Accorder sur 1090 MHz" });
     accorder.title = "Règle l'échantillonnage sur 2,4 MS/s, le gain et la fréquence sur 1090 MHz";
     accorder.onclick = async () => {
-      if (this.ctx.taux() < TAUX_ADSB) await this.ctx.reglerTaux(TAUX_ADSB);
-      const gains = this.ctx.gains();
-      // Impulsions brèves : gain fort. Avec le niveau automatique, départ vers 40 dB, puis ajustement.
-      if (gains.length) this.ctx.reglerGain(this.auto ? gains.reduce((m, x) => Math.abs(x - GAIN_DEPART) < Math.abs(m - GAIN_DEPART) ? x : m) : Math.max(...gains));
-      this.prochainReglage = performance.now() + STABILISATION_GAIN;
-      this.ctx.reglerMode("AM"); this.ctx.reglerFrequence(FREQUENCE_ADSB);
+      accorder.disabled = true;
+      infoAccord.textContent = "Accord en cours…";
+      try {
+        const gains = this.ctx.gains();
+        // Impulsions brèves : gain fort. Avec le niveau automatique, départ vers 40 dB, puis ajustement.
+        const gain = !gains.length ? null : this.auto
+          ? gains.reduce((m, x) => Math.abs(x - GAIN_DEPART) < Math.abs(m - GAIN_DEPART) ? x : m)
+          : Math.max(...gains);
+        this.prochainReglage = performance.now() + STABILISATION_GAIN;
+        const ok = await this.ctx.accorderReception(FREQUENCE_ADSB, "AM", TAUX_ADSB, gain);
+        infoAccord.textContent = ok ? "" : "Accord impossible. Consultez l’état du récepteur.";
+      } catch (e) {
+        infoAccord.textContent = `Accord impossible : ${e.message}`;
+      } finally {
+        accorder.disabled = false;
+      }
     };
+    const infoAccord = el("div", { className: "petit", role: "status" });
     const caseAuto = el("input", { type: "checkbox", checked: this.auto });
     caseAuto.onchange = () => { this.auto = caseAuto.checked; this.ctx.ecrire("niveauAuto", this.auto); this.etatNiveau = ""; };
     const niveauAuto = el("label", { className: "petit adsb-auto",
@@ -682,6 +1079,7 @@ class ADSB {
     ouvrir.setAttribute("aria-haspopup", "dialog");
     this.statut = el("div", { className: "petit" });
     this.diag = el("div", { className: "petit adsb-diag", title: "Diagnostic de réception, par seconde" });
+    const annonces = this.creerCommandeAnnonces();
     this.liste = el("ul", { className: "journal adsb-mini" });
 
     // Fenêtre de la carte.
@@ -694,7 +1092,8 @@ class ADSB {
     this.toile.setAttribute("aria-label", "Carte radar des avions reçus");
     this.tableau = el("tbody");
     const table = el("table", { className: "adsb-table" },
-      el("thead", {}, el("tr", {}, ...["Vol", "Alt. (ft)", "Vit. (kt)", "Cap", "V/z", "Dist."].map(t => el("th", { textContent: t })))), this.tableau);
+      el("thead", {}, el("tr", {}, ...["Vol", "Alt. (ft)", "Vit. (kt)", "Cap", "V/z", "Dist."].map(t =>
+        el("th", { textContent: t, className: t === "V/z" ? "voix-ignorer" : "" })))), this.tableau);
     const st = this.trafic.station;
     const lat = el("input", { type: "number", step: "0.0001", min: -90, max: 90, placeholder: "48.8566", value: st?.lat ?? "" });
     const lon = el("input", { type: "number", step: "0.0001", min: -180, max: 180, placeholder: "2.3522", value: st?.lon ?? "" });
@@ -704,23 +1103,24 @@ class ADSB {
       this.trafic.station = Number.isFinite(la) && Number.isFinite(lo) ? { lat: la, lon: lo } : null;
       this.ctx.ecrire("station", this.trafic.station); this.carte.station = this.trafic.station; this.carte.centrer();
     };
-    const pied = el("div", { className: "adsb-pied" },
+    const pied = el("div", { className: "adsb-pied voix-ignorer" },
       el("label", {}, "Station : lat. ", lat), el("label", {}, " lon. ", lon), placer,
       el("span", { className: "petit", textContent: "Facultatif : sert aux distances et aux cercles." }));
     this.dialogue = el("dialog", { className: "adsb-dialogue" },
-      el("header", {}, titre, this.resume, el("span", { className: "adsb-boutons" }, recentrer, fermer)),
+      el("header", {}, titre, this.resume, el("span", { className: "adsb-boutons" }, this.creerCommandeAnnonces(), recentrer, fermer)),
       el("div", { className: "adsb-corps" }, this.toile, el("div", { className: "adsb-cote" }, table)), pied);
     this.dialogue.setAttribute("aria-labelledby", titre.id);
+    this.dialogue.dataset.voixAvion = "selection";
     const afficher = fenetreFlottante(this.dialogue, this.dialogue.querySelector("header"), this.ctx, "carte");
     this.carte = new CarteRadar(this.toile, { surChoix: icao => { this.choisi = icao; this.majTableau(); } });
     this.carte.station = this.trafic.station;
     ouvrir.onclick = () => {
-      if (this.dialogue.open) { fermer.focus(); return; }
+      if (this.dialogue.open) { fermer.focus({ preventScroll: true }); return; }
       afficher(); this.carte.avions = [...this.trafic.avions.values()]; this.carte.centrer();
     };
     fermer.onclick = () => this.dialogue.close();
     recentrer.onclick = () => this.carte.centrer();
-    this.dialogue.addEventListener("close", () => ouvrir.focus());
+    this.dialogue.addEventListener("close", () => ouvrir.focus({ preventScroll: true }));
 
     let avant = 0, tAvant = performance.now(), dAvant = { ech: 0, pre: 0, df: 0, crc: 0 };
     this.minuterie = setInterval(() => {
@@ -751,15 +1151,20 @@ class ADSB {
         hors: "1090 MHz hors de la bande reçue : cliquez sur « Accorder ».",
         ecoute: `Écoute de 1090 MHz · ${this.trafic.avions.size} avion(s) · ${this.debit.toFixed(1)} msg/s`,
       }[this.etat];
+      this.annoncerNouveauxAvions();
       const avions = this.trier();
-      this.liste.replaceChildren(...avions.slice(0, 6).map(a => el("li", { textContent: this.ligne(a) })));
+      this.liste.replaceChildren(...avions.slice(0, 6).map(a => {
+        const ligne = el("li", { textContent: this.ligne(a) });
+        ligne.dataset.voixTexte = this.ctx.texteVocalAvion(a).filter(Boolean).join(", ");
+        return ligne;
+      }));
       if (this.dialogue.open) {
         this.resume.textContent = `${avions.length} avion(s) · ${avions.filter(a => a.lat !== undefined).length} sur la carte · ${this.debit.toFixed(1)} msg/s`;
         this.carte.avions = avions; this.carte.dessiner(); this.majTableau();
       }
     }, 250);
-    return el("div", {}, accorder, el("div", { className: "adsb-niveau" }, niveauAuto, this.texteNiveau),
-      this.statut, this.diag, this.liste, ouvrir, this.dialogue);
+    return el("div", {}, accorder, infoAccord, el("div", { className: "adsb-niveau" }, niveauAuto, this.texteNiveau),
+      this.statut, this.diag, this.liste, ouvrir, annonces, this.dialogue);
   }
 
   /** Niveau automatique : un réglage au plus toutes les 2 s, le temps que bruit et crête se stabilisent. */
@@ -806,6 +1211,7 @@ class ADSB {
         el("td", { textContent: a.cap !== undefined ? `${a.cap}°` : "—" }),
         el("td", { textContent: a.vz !== undefined ? (a.vz > 0 ? `+${a.vz}` : `${a.vz}`) : "—" }),
         el("td", { textContent: this.distance(a) || (a.lat === undefined ? "sans pos." : "") }));
+      this.ctx.texteVocalAvion(a).forEach((texte, i) => { tr.cells[i].dataset.voixTexte = texte; });
       tr.firstChild.firstChild.style.background = couleurAltitude(a.altitude);
       tr.onclick = () => {
         this.choisi = this.carte.selection = a.icao;
@@ -816,130 +1222,11 @@ class ADSB {
     }));
   }
 
-  arreter() { clearInterval(this.minuterie); if (this.dialogue?.open) this.dialogue.close(); }
+  arreter() { clearInterval(this.minuterie); this.arreterAnnonces(); if (this.dialogue?.open) this.dialogue.close(); }
 }
 
-// Scanner : relit la liste du module Mémoires, s'arrête sur un signal, reprend après un silence.
+// Scanners : seuil d'arrêt sur un signal.
 const HYSTERESIS = 3, STABILISATION = 150;   // dB ; ms ignorées après chaque changement de fréquence
-
-class ScannerMemoires {
-  static nom = "Scanner de mémoires";
-  static description = "Parcourt les mémoires, s'arrête sur un signal et reprend quand il se tait.";
-
-  demarrer() {
-    this.seuil = this.ctx.lire("seuil", -60); this.duree = this.ctx.lire("duree", 0.35); this.reprise = this.ctx.lire("reprise", 3);
-    this.exclues = new Set(this.ctx.lire("exclues", []));
-    this.boucle = this.ctx.lire("boucle", true); this.tours = 0; this.fini = false;
-    this.niveaux = []; this.actif = false; this.etat = "arret"; this.indice = -1; this.journal = [];
-    this.charger();
-    this.ctx.abonner("niveau", db => { this.niveaux.push([performance.now(), db]); if (this.niveaux.length > 200) this.niveaux.splice(0, 100); });
-  }
-  charger() {
-    let liste;
-    try { liste = JSON.parse(localStorage.getItem("sdr-web/Mémoires/liste")); } catch { liste = null; }
-    this.memoires = [...(Array.isArray(liste) ? liste : MEMOIRES_DEFAUT)].sort((a, b) => a.f - b.f);
-  }
-  cle(m) { return `${m.f}/${m.mode}`; }
-  canaux() { return this.memoires.map((m, i) => i).filter(i => !this.exclues.has(this.cle(this.memoires[i]))); }
-
-  creerPanneau() {
-    this.bMarche = el("button", { type: "button" }); this.bMarche.onclick = () => this.basculer();
-    const passer = el("button", { type: "button", textContent: "Passer", title: "Quitter le canal actuel et continuer" }); passer.onclick = () => this.actif && this.suivant();
-    const relire = el("button", { type: "button", textContent: "Relire", title: "Relire la liste du module Mémoires" });
-    relire.onclick = () => { this.charger(); this.indice = -1; this.remplir(); };
-    this.statut = el("div", { className: "petit scanner-statut" });
-    const curseur = (titre, cle, min, max, pas, texte) => {
-      const val = el("span", { className: "petit", textContent: texte(this[cle]) });
-      const c = el("input", { type: "range", min, max, step: pas, value: this[cle] });
-      c.oninput = () => { this[cle] = Number(c.value); val.textContent = texte(this[cle]); this.ctx.ecrire(cle, this[cle]); };
-      return el("label", { className: "scanner-reglage" }, el("span", { textContent: titre }), c, val);
-    };
-    this.ul = el("ul", { className: "journal scanner-liste" });
-    this.ulJournal = el("ul", { className: "journal" });
-    const boucle = el("input", { type: "checkbox", checked: this.boucle });
-    boucle.onchange = () => { this.boucle = boucle.checked; this.ctx.ecrire("boucle", this.boucle); };
-    this.caseBoucle = el("label", { className: "petit scanner-boucle", title: "Reprendre au début après la dernière mémoire ; sinon un seul passage" }, boucle, " En boucle");
-    this.remplir();
-    this.minuterie = setInterval(() => this.pas(), 50);
-    this.afficher();
-    return el("div", {},
-      el("div", { className: "scanner-boutons" }, this.bMarche, passer, relire), this.caseBoucle, this.statut,
-      curseur("Seuil", "seuil", -110, -20, 1, v => `${v} dBFS`),
-      curseur("Par canal", "duree", 0.2, 2, 0.05, v => `${v.toFixed(2)} s`),
-      curseur("Reprise", "reprise", 1, 15, 1, v => `${v} s`),
-      this.ul, el("div", { className: "petit", textContent: "Derniers arrêts :" }), this.ulJournal);
-  }
-  remplir() {
-    this.ul.replaceChildren(...this.memoires.map((m, i) => {
-      const c = el("input", { type: "checkbox", checked: !this.exclues.has(this.cle(m)), title: "Décocher pour sauter cette mémoire" });
-      c.onchange = () => { c.checked ? this.exclues.delete(this.cle(m)) : this.exclues.add(this.cle(m)); this.ctx.ecrire("exclues", [...this.exclues]); };
-      const li = el("li", {}, el("label", {}, c, ` ${this.numero(i)} ${(m.f / 1e6).toFixed(4)} ${m.mode} · ${m.nom}`)); li.dataset.i = i;
-      return li;
-    }));
-  }
-  basculer() {
-    if (this.actif) { this.actif = false; this.etat = "arret"; }
-    else if (!this.canaux().length) { this.statut.textContent = "Aucune mémoire à scanner : cochez-en au moins une."; return; }
-    else { this.actif = true; this.tours = 1; this.fini = false; this.indice = -1; this.suivant(); }
-    this.afficher();
-  }
-  suivant() {
-    const canaux = this.canaux();
-    if (!canaux.length) { this.actif = false; this.etat = "arret"; return; }
-    const apres = canaux.find(i => i > this.indice);
-    if (apres === undefined && this.indice >= 0) {   // fin de la liste
-      if (!this.boucle) { this.actif = false; this.etat = "arret"; this.fini = true; this.afficher(); return; }
-      this.tours++;
-    }
-    this.indice = apres ?? canaux[0];
-    const m = this.memoires[this.indice];
-    this.ctx.reglerMode(m.mode); this.ctx.reglerFrequence(m.f);
-    this.fAttendue = this.ctx.frequence(); this.tAccord = performance.now(); this.tSilence = null; this.etat = "mesure";
-    this.afficher();
-  }
-  niveauDepuis(t) { let m = null; for (const [ti, db] of this.niveaux) if (ti >= t) m = m === null ? db : Math.max(m, db); return m; }
-  pas() {
-    if (!this.actif) return;
-    const maintenant = performance.now();
-    if (Math.abs(this.ctx.frequence() - this.fAttendue) > 1) {   // fréquence changée à la main
-      this.actif = false; this.etat = "arret"; this.afficher(); this.statut.textContent = "Scanner arrêté : fréquence changée à la main."; return;
-    }
-    if (this.etat === "mesure") {
-      if (maintenant - this.tAccord < STABILISATION + this.duree * 1000) return;
-      const db = this.niveauDepuis(this.tAccord + STABILISATION);
-      if (db !== null && db > this.seuil) {
-        this.etat = "signal";
-        const m = this.memoires[this.indice];
-        this.journal.unshift(`${new Date().toLocaleTimeString("fr-FR")}  ${(m.f / 1e6).toFixed(4)}  ${m.nom}  ${db.toFixed(0)} dBFS`);
-        this.journal.length = Math.min(this.journal.length, 20);
-        this.ulJournal.replaceChildren(...this.journal.map(t => el("li", { textContent: t })));
-      } else this.suivant();
-    } else if (this.etat === "signal") {
-      const db = this.niveauDepuis(maintenant - 300);
-      if (db === null) { /* pas de mesure récente : on ne conclut rien */ }
-      else if (db > this.seuil - HYSTERESIS) this.tSilence = null;
-      else if (this.tSilence === null) this.tSilence = maintenant;
-      else if (maintenant - this.tSilence >= this.reprise * 1000) this.suivant();
-    }
-    this.afficher();
-  }
-  numero(i) { const n = this.memoires.length; return `CH ${String(i + 1).padStart(String(n).length, "0")}`; }
-  canal(texte) {   // à côté de la fréquence, dans la barre du haut
-    if (texte !== this.canalAffiche) { this.canalAffiche = texte; this.ctx.afficherCanal?.(texte); }
-  }
-  afficher() {
-    const courant = this.memoires[this.indice];
-    this.canal(this.actif && courant ? `${this.numero(this.indice)}/${this.memoires.length} · ${courant.nom}` : null);
-    this.bMarche.textContent = this.actif ? "■ Arrêter" : "▶ Scanner";
-    for (const li of this.ul.children) li.classList.toggle("courant", this.actif && Number(li.dataset.i) === this.indice);
-    if (!this.actif) { this.statut.textContent = `${this.fini ? "Passage terminé" : "Arrêté"} · ${this.canaux().length} mémoire(s) à scanner`; return; }
-    const m = this.memoires[this.indice], t = `${(m.f / 1e6).toFixed(4)} MHz ${m.mode} · ${m.nom}`;
-    this.statut.textContent = this.etat === "signal"
-      ? `● Signal sur ${t}${this.tSilence === null ? "" : ` · reprise dans ${Math.max(0, this.reprise - (performance.now() - this.tSilence) / 1000).toFixed(0)} s`}`
-      : `Balayage… ${t} · tour ${this.tours}`;
-  }
-  arreter() { clearInterval(this.minuterie); this.actif = false; this.canal(null); }
-}
 
 // Scanner de fréquences : plage début–fin avec un pas, arrêt sur signal, reprise après un silence.
 const PAS_SCAN = [5, 6.25, 8.33, 10, 12.5, 20, 25, 50, 100, 200], MODES_SCAN = ["NFM", "AM", "WFM", "USB", "LSB", "CW"];
@@ -1136,7 +1423,7 @@ class ScannerFrequences {
   arreter() { clearInterval(this.minuterie); this.actif = false; }
 }
 
-// Fréquences SSTV préréglées : [Hz, mode, libellé] (ondes courtes reprises d'IC-7300 Scope).
+// Fréquences SSTV préréglées : [Hz, mode, libellé].
 const FREQUENCES_SSTV = [
   [145_800_000, "NFM", "ISS (ARISS), PD120"], [144_500_000, "NFM", "2 m, appel SSTV (IARU Région 1)"],
   [50_510_000, "USB", "6 m"], [28_680_000, "USB", "10 m"], [21_340_000, "USB", "15 m"],
@@ -1146,6 +1433,7 @@ const FREQUENCES_SSTV = [
 
 class ModuleSSTV {
   static nom = "Décodeur SSTV";
+  static lectureVocale = false;
   static description = "Images SSTV (ISS en PD120, Martin, Scottie, Robot, PD) décodées depuis l'audio, téléchargeables en PNG.";
 
   demarrer() {
@@ -1190,11 +1478,17 @@ class ModuleSSTV {
       const avantF = this.ctx.frequence(), avantMode = this.ctx.mode();
       this.ctx.reglerMode(mode); this.ctx.reglerFrequence(f);
       avertissement.hidden = Math.abs(this.ctx.frequence() - f) <= 1;
+      this.prereglage = avertissement.hidden ? [f, mode] : null;
       if (!avertissement.hidden) {      // hors de la plage de la clé : retour où l'on était, et pourquoi
         this.ctx.reglerMode(avantMode); this.ctx.reglerFrequence(avantF); frequence.value = "";
         avertissement.textContent = `${(f / 1e6).toFixed(3).replace(".", ",")} MHz est hors de la plage de la clé : réception impossible. Ondes courtes : convertisseur HF (réglage « Convert. »), clé RTL-SDR Blog V4 ou échantillonnage direct (menu Entrée).`;
       }
     };
+    // Le récepteur quitte la fréquence préréglée : la liste revient sur « Prérégler… », pour qu'on puisse la rechoisir.
+    this.ctx.abonner("vfo", (f, mode) => {
+      const p = this.prereglage;
+      if (p && (Math.abs(f - p[0]) > 1 || mode !== p[1])) { this.prereglage = null; frequence.value = ""; }
+    });
     const actions = el("div", { className: "scanner-choix sstv-actions" }, telecharger,
       el("label", { className: "petit sstv-auto" }, this.auto, " Télécharger chaque image"));
     const contenu = el("div", { className: "cw-contenu sstv-contenu" }, el("div", { className: "scanner-choix" }, frequence), avertissement, this.canevas,
@@ -1292,6 +1586,7 @@ class DecodeurCW {
   creerPanneau() {
     this.zone = el("div", { className: "cw-texte", role: "log", ariaLive: "polite" });
     this.zone.dataset.vide = "Mode CW, squelch ouvert : calez-vous sur une station…";
+    this.zone.dataset.voixCw = "otan";
     this.statut = el("div", { className: "petit" });
     const mode = el("button", { type: "button", textContent: "Mode CW" });
     mode.onclick = () => this.ctx.reglerMode("CW");
@@ -1336,6 +1631,171 @@ class DecodeurCW {
   }
 
   arreter() { clearInterval(this.minuterie); this.fil?.terminate(); if (this.dialogue?.open) this.dialogue.close(); }
+}
+
+// Décodeur RTTY : même algorithme que le module decodeur_rtty.py de SDR Modulaire (rtty.js).
+// L'audio (48 kHz, après AGC et squelch) est décodé dans le rappel : environ 1,5 % du temps réel.
+class DecodeurRTTYModule {
+  static nom = "Décodeur RTTY";
+  static description = "Télétype RTTY (Baudot) décodé depuis l'audio USB ou LSB : 45,45 Bd / 170 Hz des radioamateurs, 50 Bd / 450 Hz du DWD… Accord automatique sur les tonalités, AFC, ATC contre l'évanouissement.";
+
+  demarrer() {
+    const r = this.ctx.lire("reglages", {});
+    this.decodeur = new DecodeurRTTY(1500, r.bauds ?? 45.45, r.shift ?? 170);
+    Object.assign(this.decodeur, { usos: r.usos ?? true, afc: r.afc ?? true, seuilDb: r.seuilDb ?? 3 });
+    this.derniereAudio = -Infinity; this.silence = false;
+    this.ctx.abonner("audio", (a, taux) => this.recevoir(a, taux));
+  }
+
+  recevoir(a, taux) {
+    this.derniereAudio = performance.now();
+    let nonNul = false; for (let i = 0; i < a.length; i += 16) if (a[i] !== 0) { nonNul = true; break; }
+    this.silence = !nonNul;
+    const haut = this.ctx.mode() !== "LSB";
+    if (haut !== this.decodeur.markHaut) this.decodeur.regler({ markHaut: haut });
+    this.decodeur.traiter(a, taux);
+  }
+
+  memoriser() {
+    const d = this.decodeur;
+    this.ctx.ecrire("reglages", { bauds: d.bauds, shift: d.shift, usos: d.usos, afc: d.afc, seuilDb: d.seuilDb });
+  }
+
+  accorder() {
+    const f = this.decodeur.chercher();
+    if (f === null) { this.avis = "Aucune paire de tonalités au bon écart : vérifiez le shift, le mode et la fréquence"; this.finAvis = performance.now() + 4000; return; }
+    this.decodeur.regler({ centre: f });
+  }
+
+  creerPanneau() {
+    const d = this.decodeur;
+    const choix = el("select", { title: "Vitesse et écart des tonalités de l'émission" });
+    REGLAGES_RTTY.forEach(([nom], i) => choix.add(new Option(nom, i)));
+    choix.add(new Option("Personnalisé", REGLAGES_RTTY.length));
+    const accorder = el("button", { type: "button", textContent: "Accorder", title: "Cherche dans le spectre la paire de tonalités la plus forte" });
+    accorder.onclick = () => this.accorder();
+    const nombre = (props, largeur) => { const e = el("input", { type: "number", ...props }); e.style.width = largeur; return e; };
+    const bauds = nombre({ min: 20, max: 300, step: 0.01, value: d.bauds, title: "Vitesse (bauds)" }, "5em");
+    const shift = nombre({ min: 50, max: 1200, step: 1, value: d.shift, title: "Shift : écart entre mark et space (Hz)" }, "4.5em");
+    this.centre = nombre({ min: F_MIN_RTTY, max: F_MAX_RTTY, step: 1, value: Math.round(d.centre), title: "Milieu des deux tonalités dans l'audio (Hz)" }, "4.5em");
+    const choisirSelon = () => {
+      const i = REGLAGES_RTTY.findIndex(([, b, s]) => Math.abs(b - d.bauds) < 0.01 && s === d.shift);
+      choix.value = i < 0 ? REGLAGES_RTTY.length : i;
+    };
+    choisirSelon();
+    choix.onchange = () => {
+      const i = Number(choix.value);
+      if (i >= REGLAGES_RTTY.length) return;
+      const [, b, s] = REGLAGES_RTTY[i];
+      bauds.value = b; shift.value = s; d.regler({ bauds: b, shift: s }); this.memoriser();
+    };
+    const manuel = () => {
+      const b = Number(bauds.value), s = Number(shift.value);
+      if (!(b >= 20 && b <= 300 && s >= 50 && s <= 1200)) { bauds.value = d.bauds; shift.value = d.shift; return; }
+      d.regler({ bauds: b, shift: s }); choisirSelon(); this.memoriser();
+    };
+    bauds.onchange = manuel; shift.onchange = manuel;
+    this.centre.onchange = () => { const c = Number(this.centre.value); if (c >= F_MIN_RTTY && c <= F_MAX_RTTY) d.regler({ centre: c }); };
+
+    this.toile = el("canvas", { width: 600, height: 70, title: "Spectre de l'audio : cliquez entre les deux tonalités (ou sur « Accorder »)" });
+    this.toile.style.cssText = "width: 100%; height: 70px; display: block; background: #08101a; cursor: crosshair; border-radius: 6px";
+    this.toile.onclick = e => {
+      const r = this.toile.getBoundingClientRect(), f = F_MIN_RTTY + (e.clientX - r.left) / r.width * (F_MAX_RTTY - F_MIN_RTTY);
+      const trouve = d.chercher(f, Math.max(40, 0.6 * d.shift));      // la paire la plus proche du clic, sinon le clic
+      d.regler({ centre: trouve ?? f });
+    };
+
+    this.zone = el("div", { className: "cw-texte", role: "log", ariaLive: "polite" });
+    this.zone.style.whiteSpace = "pre-wrap";
+    this.zone.dataset.vide = "USB ou LSB, squelch ouvert : calez-vous sur une émission RTTY puis « Accorder »…";
+    this.statut = el("div", { className: "petit" });
+    const caseA = (texte, valeur, titre, action) => {
+      const c = el("input", { type: "checkbox", checked: valeur });
+      c.onchange = () => { action(c.checked); this.memoriser(); };
+      return el("label", { className: "sstv-auto", title: titre }, c, texte);
+    };
+    const inverse = caseA("Inverser", false, "Échange mark et space (émission en polarité inverse, ou mauvaise bande latérale)", v => d.regler({ inverse: v }));
+    const afc = caseA("AFC", d.afc, "Suit une lente dérive de fréquence de l'émetteur ou de la clé", v => { d.afc = v; });
+    const usos = caseA("Lettres après espace", d.usos, "Revient aux lettres après chaque espace (« unshift on space »), l'usage le plus courant ; décocher pour de longues suites de chiffres", v => d.regler({ usos: v }));
+    const seuil = nombre({ min: 0, max: 30, step: 1, value: d.seuilDb, title: "Rapport signal/bruit des tonalités en dessous duquel rien n'est affiché (évite les caractères au hasard sur le bruit) ; 0 = tout afficher" }, "3.5em");
+    seuil.onchange = () => { d.seuilDb = Math.max(0, Math.min(30, Number(seuil.value) || 0)); this.memoriser(); };
+    const usb = el("button", { type: "button", textContent: "USB", title: "Passe le VFO en USB" });
+    usb.onclick = () => this.ctx.reglerMode("USB");
+    const lsb = el("button", { type: "button", textContent: "LSB", title: "Passe le VFO en LSB (radioamateurs)" });
+    lsb.onclick = () => this.ctx.reglerMode("LSB");
+    const effacer = el("button", { type: "button", textContent: "Effacer" });
+    effacer.onclick = () => { this.zone.textContent = ""; };
+    const copier = el("button", { type: "button", textContent: "Copier" });
+    copier.onclick = () => navigator.clipboard?.writeText(this.zone.textContent).then(() => {
+      copier.textContent = "Copié"; setTimeout(() => { copier.textContent = "Copier"; }, 1200);
+    }).catch(() => {});
+    const enregistrer = el("button", { type: "button", textContent: "Enregistrer", title: "Télécharge le texte décodé, avec la date, la fréquence et les réglages" });
+    enregistrer.onclick = () => {
+      const t = new Date(), local = new Date(t.getTime() - t.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+      const contenu = `[${local.replace("T", " ")} ${(this.ctx.frequence() / 1e6).toFixed(4)} MHz ${this.ctx.mode()} ${d.bauds} Bd ${d.shift} Hz]\n${this.zone.textContent}\n`;
+      const a = el("a", { href: URL.createObjectURL(new Blob([contenu], { type: "text/plain" })), download: `rtty_${local.replace(/[-:]/g, "").replace("T", "_")}.txt` });
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    };
+    const options = el("div", { className: "scanner-choix cw-actions" }, inverse, afc, usos, el("label", { className: "sstv-auto" }, "Seuil ", seuil, " dB"));
+    const actions = el("div", { className: "scanner-choix cw-actions" }, usb, lsb, effacer, copier, enregistrer);
+    const aide = el("div", { className: "petit", textContent: "Ondes courtes : clé qui reçoit la HF ou convertisseur · fréquences : survolez ce texte",
+      title: "Clé qui reçoit la HF (RTL-SDR Blog V4, échantillonnage direct) ou convertisseur.\nRadioamateurs : vers 14,080–14,100 MHz et 7,040 MHz, surtout pendant les concours (LSB).\nMétéo DWD (programme de 2023, à vérifier sur dwd.de) : 11 039 et 14 467,3 kHz en 50 Bd / 450 Hz, 147,3 kHz en 50 Bd / 85 Hz." });
+    aide.style.color = "var(--doux)";
+    const contenu = el("div", { className: "cw-contenu" },
+      el("div", { className: "scanner-choix" }, choix, accorder),
+      el("div", { className: "scanner-choix cw-actions" }, el("label", {}, bauds, " Bd"), el("label", {}, shift, " Hz"), el("label", {}, "centre ", this.centre, " Hz")),
+      this.toile, this.zone, this.statut, options, actions, aide);
+    const { panneau, dialogue } = panneauAgrandissable(this.ctx, { titre: "Décodeur RTTY", id: "rtty-titre", contenu, actions,
+      tailleDefaut: 1.4, defiler: this.zone, attenteTexte: "Texte affiché dans la fenêtre agrandie." });
+    this.dialogue = dialogue;
+    this.minuterie = setInterval(() => this.rafraichir(), 200);
+    this.rafraichir();
+    return panneau;
+  }
+
+  dessiner() {
+    const c = this.toile, d = this.decodeur, l = Math.max(100, Math.round(c.clientWidth || 600));
+    if (c.width !== l) c.width = l;
+    const g = c.getContext("2d"), h = c.height;
+    g.fillStyle = "#08101a"; g.fillRect(0, 0, l, h);
+    const x = f => (f - F_MIN_RTTY) / (F_MAX_RTTY - F_MIN_RTTY) * l;
+    if (d.spectre) {
+      const hz = TAUX_RTTY / N_FFT_RTTY, a = Math.floor(F_MIN_RTTY / hz), b = Math.floor(F_MAX_RTTY / hz);
+      const n = Math.max(1, Math.floor((b - a) / l)), seg = [];
+      for (let k = a; k + n <= b; k += n) { let m = -Infinity; for (let q = 0; q < n; q++) m = Math.max(m, d.spectre[k + q]); seg.push(m); }
+      const tri = Float64Array.from(seg).sort(), bas = tri[Math.floor(0.2 * (tri.length - 1))] - 3;
+      const haut = Math.max(bas + 25, tri[tri.length - 1] + 3);
+      g.strokeStyle = "#00e5ff"; g.lineWidth = 1; g.beginPath();
+      seg.forEach((v, k) => { const px = l * k / (seg.length - 1), py = h - (v - bas) / (haut - bas) * (h - 4); k ? g.lineTo(px, py) : g.moveTo(px, py); });
+      g.stroke();
+    }
+    const [fm, fs] = d.frequences();
+    g.setLineDash([4, 3]); g.font = "11px monospace";
+    for (const [f, coul, nom] of [[fm, "#ff7a1a", "M"], [fs, "#39ff9f", "S"]]) {
+      g.strokeStyle = coul; g.fillStyle = coul; g.beginPath(); g.moveTo(x(f) + 0.5, 0); g.lineTo(x(f) + 0.5, h); g.stroke(); g.fillText(nom, x(f) + 3, 11);
+    }
+    g.setLineDash([]);
+  }
+
+  rafraichir() {
+    const d = this.decodeur, morceau = d.lireTexte();
+    if (morceau) {
+      this.zone.textContent = (this.zone.textContent + morceau).slice(-6000);
+      this.zone.scrollTop = this.zone.scrollHeight;
+    }
+    if (document.activeElement !== this.centre) this.centre.value = Math.round(d.centre);
+    this.dessiner();
+    const m = this.ctx.mode(), [fm, fs] = d.frequences();
+    const t = this.avis && performance.now() < this.finAvis ? this.avis
+      : performance.now() - this.derniereAudio > 1500 ? "En attente de l'audio : démarrez la clé."
+      : !["USB", "LSB"].includes(m) ? `Mode ${m} : passez en USB ou LSB pour décoder`
+      : this.silence ? "Squelch fermé : ouvrez-le pour décoder"
+      : d.snr === null ? "Analyse de l'audio…"
+      : `Mark ${Math.round(fm)} Hz · space ${Math.round(fs)} Hz · S/B ${Math.round(d.snr)} dB${d.snr < d.seuilDb ? " · sous le seuil" : ""} · ${d.caracteres} car. · ${d.erreurs} err. d'arrêt`;
+    if (this.statut.textContent !== t) this.statut.textContent = t;
+  }
+
+  arreter() { clearInterval(this.minuterie); if (this.dialogue?.open) this.dialogue.close(); }
 }
 
 // Décodeur APRS : même démodulateur que le module decodeur_aprs.py de SDR Modulaire (aprs.js).
@@ -1466,7 +1926,7 @@ class DecodeurAPRS {
       this.station = Number.isFinite(la) && Number.isFinite(lo) ? { lat: la, lon: lo } : null;
       this.ctx.ecrire("station", this.station); this.carte.station = this.station; this.carte.centrer(); this.majTableau();
     };
-    const pied = el("div", { className: "adsb-pied" },
+    const pied = el("div", { className: "adsb-pied voix-ignorer" },
       el("label", {}, "Station : lat. ", lat), el("label", {}, " lon. ", lon), placer,
       el("span", { className: "petit", textContent: "Facultatif : sert aux distances et aux cercles (reprise du module ADS-B si déjà saisie)." }));
     const entete = el("header", {}, titre, this.resume, el("span", { className: "adsb-boutons" }, recentrer, fermer));
@@ -1561,7 +2021,10 @@ class DecodeurFT {
       if (data.erreur) { this.erreur = data.erreur; return; }
       const heure = new Date(data.utc).toISOString().slice(11, 19);
       for (const message of data.messages) {
-        const ligne = el("div", { textContent: `${heure}  ${Math.round(message.freq)} Hz  ${message.msg}` });
+        const entete = `${heure}  ${Math.round(message.freq)} Hz`;
+        const ligne = el("div", { textContent: `${entete}  ${message.msg}` });
+        ligne.dataset.enteteFt = entete;
+        ligne.dataset.messageFt = message.msg;
         this.zone.append(ligne);
         if (this.zone.childElementCount > 200) this.zone.firstElementChild.remove();
       }
@@ -1683,129 +2146,199 @@ class DecodeurFT {
 }
 
 
-class DecodeurDMR {
-  static nom = "Décodeur DMR";
-  static description = "Appels DMR (relais et direct) : slot, color code, groupe ou appel privé, ID et alias de l'émetteur, SMS. La voix n'est pas décodée.";
+// WSPR : cycles de 2 min aux minutes paires UTC ; wsprd reçoit les 114 premières secondes.
+const CYCLE_WSPR = 120_000, DUREE_WSPR = 114_000;
+// Fréquences d'accord WSPR en USB (Hz), table par défaut de WSJT-X.
+const BANDES_WSPR = [
+  ["2200 m", 136_000], ["630 m", 474_200], ["160 m", 1_836_600], ["80 m", 3_568_600], ["60 m", 5_287_200],
+  ["40 m", 7_038_600], ["30 m", 10_138_700], ["20 m", 14_095_600], ["17 m", 18_104_600], ["15 m", 21_094_600],
+  ["12 m", 24_924_600], ["10 m", 28_124_600], ["6 m", 50_293_000], ["4 m", 70_091_000], ["2 m", 144_489_000],
+  ["70 cm", 432_300_000],
+];
+const bandeWSPR = f => BANDES_WSPR.find(b => Math.abs(f - b[1]) < 500)?.[0] ?? "";
+const locatorValide = l => /^[A-R]{2}\d{2}([A-X]{2})?$/i.test(l || "");
+/** Centre d'un carré Maidenhead (4 ou 6 caractères) : { lat, lon } en degrés. */
+function positionLocator(locator) {
+  const l = locator.toUpperCase(), c = i => l.charCodeAt(i) - 65;
+  let lon = c(0) * 20 - 180 + Number(l[2]) * 2, lat = c(1) * 10 - 90 + Number(l[3]);
+  if (l.length >= 6) { lon += c(4) * 5 / 60 + 2.5 / 60; lat += c(5) * 2.5 / 60 + 1.25 / 60; } else { lon += 1; lat += 0.5; }
+  return { lat, lon };
+}
+/** Ligne de wsprd : « 1348  -5 -0.4  18.106125 -1  EB1A IN53 27 » ; locator absent pour les indicatifs
+ *  composés (« PJ4/K1ABC 33 »), indicatif entre chevrons quand il est haché. */
+function ligneWSPR(ligne) {
+  const m = ligne.trim().match(/^(\d{4})\s+(-?\d+)\s+(-?[\d.]+)\s+([\d.]+)\s+(-?\d+)\s+(.+?)\s*$/);
+  if (!m) return null;
+  const mots = m[6].split(/\s+/);
+  if (!/^-?\d+$/.test(mots.at(-1))) return null;
+  const dbm = Number(mots.pop());
+  return {
+    heure: `${m[1].slice(0, 2)}:${m[1].slice(2)}`, snr: Number(m[2]), dt: Number(m[3]),
+    frequence: Math.round(Number(m[4]) * 1e6), derive: Number(m[5]),
+    indicatif: mots[0] ?? "", locator: locatorValide(mots[1]) ? mots[1] : "", dbm,
+  };
+}
+
+class DecodeurWSPR {
+  static nom = "Décodeur WSPR";
+  static description = "Balises WSPR reçues en USB, décodées dans le navigateur par wsprd (WSJT-X) sur des cycles de 2 min aux minutes paires UTC.";
 
   demarrer() {
-    this.cle = ""; this.derniersIQ = -Infinity; this.couvert = false;
-    this.enCours = new Map();          // slot → { ...appel, heure, li }
-    this.moteur = null; this.bruit = null; this.crete = null;
-    this.ctx.abonner("iq", (re, im, centre, taux) => this.recevoir(re, im, centre, taux));
+    this.sequence = 0;
+    this.pret = false;
+    this.occupe = false;
+    this.dernierAudio = 0;
+    this.profond = this.ctx.lire("profond", false);
+    this.locator = this.ctx.lire("locator", "");
+    this.fil = new Worker(new URL("./wsprd-worker.js?v=1", import.meta.url));
+    this.fil.onmessage = ({ data }) => {
+      if (data.pret) { this.pret = true; return; }
+      if (data.sequence === undefined) { this.erreur = data.erreur; return; }
+      this.occupe = false;
+      if (data.sequence !== this.sequence) return;
+      if (data.erreur) { this.erreur = data.erreur; return; }
+      const vues = new Set();
+      const stations = data.lignes.map(ligneWSPR).filter(s => {
+        if (!s) return false;
+        const cle = `${s.indicatif} ${Math.floor(s.frequence / 10)}`;
+        if (vues.has(cle)) return false;
+        vues.add(cle); return true;
+      }).sort((a, b) => a.frequence - b.frequence);
+      for (const s of stations) this.ajouter(s);
+      const heure = new Date(data.utc).toISOString().slice(11, 16);
+      this.bilan = `Cycle de ${heure} UTC : ${stations.length} station(s) · décodé en ${(data.duree / 1000).toFixed(1).replace(".", ",")} s`;
+    };
+    this.fil.onerror = e => { this.erreur = e.message || "décodeur indisponible"; };
+    this.ctx.abonner("audio", (audio, taux) => this.recevoir(audio, taux, Date.now()));
+    this.ctx.abonner("vfo", () => this.reinitialiser());
   }
 
-  recevoir(re, im, centre, taux) {
-    this.derniersIQ = performance.now();
-    const f = this.ctx.frequence();
-    this.couvert = Math.abs(f - centre) + 8_000 < 0.42 * taux;
-    if (!this.couvert) return;
-    const cle = `${centre}/${taux}`;
-    if (cle !== this.cle) {                  // nouvelle bande : chaîne neuve (changer de fréquence garde le décodeur)
-      this.cle = cle;
-      const d1 = Math.round(taux / 240_000), fs1 = taux / d1, d2 = Math.round(fs1 / TAUX_DMR);
-      this.nco = new NCO(taux);
-      this.etage1 = new FirComplexe(passeBas(taux, 30_000, d1 * 4 + 1), d1);
-      this.etage2 = new FirComplexe(passeBas(fs1, 7_000, d2 * 12 + 1), d2);
-      this.pr = 1; this.pi = 0;
-      this.moteur = new MoteurDMR();
+  reinitialiser() {
+    this.sequence++;
+    this.finAudio = undefined;
+    this.dernierAudio = 0;
+    this.audio = null;
+    this.bilan = "";
+  }
+
+  recevoir(audio, taux, maintenant) {
+    if (!this.pret || this.erreur || this.ctx.mode() !== "USB" || !audio.length) return;
+    const cycle = taux * CYCLE_WSPR / 1000, taille = taux * DUREE_WSPR / 1000;
+    const arrivee = Math.round(maintenant * taux / 1000) - audio.length;
+    if (this.taux !== taux || Math.abs(arrivee - this.finAudio) > taux / 2) this.reinitialiser();
+    this.taux = taux;
+    const debut = this.finAudio ?? arrivee;
+    this.finAudio = debut + audio.length;
+    this.dernierAudio = maintenant;
+
+    for (let i = 0; i < audio.length;) {
+      const instant = debut + i;
+      // Un cycle entamé au démarrage est ignoré. Le premier complet commence à la prochaine minute paire UTC.
+      const position = instant % cycle;
+      if (position >= taille) { i += Math.min(audio.length - i, cycle - position); continue; }
+      const n = Math.min(audio.length - i, taille - position);
+      if (position === 0) this.audio = new Float32Array(taille);
+      if (this.audio) {
+        this.audio.set(audio.subarray(i, i + n), position);
+        if (position + n === taille) {
+          if (!this.occupe) {
+            this.occupe = true;
+            const utc = Math.round((instant - position) * 1000 / taux);
+            this.fil.postMessage({ audio: this.audio, taux, utc, accord: this.ctx.frequence(), profond: this.profond,
+              sequence: this.sequence }, [this.audio.buffer]);
+          }
+          this.audio = null;
+        }
+      }
+      i += n;
     }
-    this.nco.freq = f - centre;
-    const [cr, ci] = this.etage2.traiter(...this.etage1.traiter(...this.nco.melanger(re, im)));
-    if (!cr.length) return;
-    let p = 0;
-    for (let k = 0; k < cr.length; k++) p += cr[k] * cr[k] + ci[k] * ci[k];
-    p = 10 * Math.log10(p / cr.length + 1e-20);
-    this.bruit = this.bruit === null ? p : Math.min(p, this.bruit + 0.02);
-    this.crete = this.crete === null ? p : Math.max(p, this.crete - 0.5);
-    const fm = new Float32Array(cr.length), k2 = TAUX_DMR / (2 * Math.PI);
-    let pr = this.pr, pi = this.pi;
-    for (let k = 0; k < cr.length; k++) { const a = cr[k], b = ci[k]; fm[k] = Math.atan2(b * pr - a * pi, a * pr + b * pi) * k2; pr = a; pi = b; }
-    this.pr = pr; this.pi = pi;
-    for (const ev of this.moteur.traiter(fm)) this.evenement(ev);
   }
 
-  ligne(texte) {
-    const li = el("li", { textContent: texte });
-    this.liste.prepend(li);
-    while (this.liste.childElementCount > 300) this.liste.lastElementChild.remove();
-    return li;
+  distance(locator) {
+    if (!locatorValide(this.locator) || !locatorValide(locator)) return "";
+    const a = positionLocator(this.locator), b = positionLocator(locator);
+    return `${Math.round(distanceKm(a.lat, a.lon, b.lat, b.lon))}`;
   }
 
-  texteLigne(a, fin) {
-    const cc = a.cc !== null && a.cc !== undefined ? ` · CC ${a.cc}` : "";
-    return `${a.heure}  ${nomSlot(a.slot)}${cc}  ${texteAppel(a)}${fin}`;
-  }
-
-  evenement(ev) {
-    if (!this.liste) return;
-    const h = new Date().toTimeString().slice(0, 8), s = ev.slot;
-    if (ev.type === "appel") {
-      const a = { ...ev, heure: h };
-      a.li = this.ligne(this.texteLigne(a, "  …"));
-      this.enCours.set(s, a);
-    } else if (ev.type === "alias" && this.enCours.has(s)) {
-      const a = this.enCours.get(s); a.alias = ev.texte; a.li.textContent = this.texteLigne(a, "  …");
-    } else if (ev.type === "fin" && this.enCours.has(s)) {
-      const a = this.enCours.get(s); a.alias = ev.alias || a.alias;
-      a.li.textContent = this.texteLigne(a, `  ${ev.duree.toFixed(1).replace(".", ",")} s`);
-      this.enCours.delete(s);
-    } else if (ev.type === "sms") {
-      this.ligne(`${h}  ${nomSlot(s)}  ${ev.src} → ${ev.groupe ? "TG" : "privé"} ${ev.dst} · ${ev.texte}${ev.crc ? "" : "  (CRC faux)"}`);
-    } else if (ev.type === "donnees" && (ev.blocs === 0 || this.voirCsbk.checked)) {
-      this.ligne(`${h}  ${nomSlot(s)}  données ${SAP_DMR[ev.sap] ?? `SAP ${ev.sap}`} ${ev.src} → ${ev.groupe ? "groupe" : "privé"} ${ev.dst}`);
-    } else if (ev.type === "csbk" && this.voirCsbk.checked) {
-      this.ligne(ev.opcode === 0x3D ? `${h}  ${nomSlot(s)}  préambule ${ev.src} → ${ev.groupe ? "TG" : "privé"} ${ev.dst}`
-        : `${h}  ${nomSlot(s)}  CSBK ${ev.opcode.toString(16).toUpperCase().padStart(2, "0")} ${FID_DMR[ev.fid] ?? ""}`.trimEnd());
-    }
+  ajouter(s) {
+    const ligne = el("tr", {},
+      ...[s.heure, s.snr, s.dt.toFixed(1).replace(".", ","), (s.frequence / 1e6).toFixed(6).replace(".", ","),
+        s.derive, s.indicatif, s.locator, s.dbm, this.distance(s.locator)].map(v => el("td", { textContent: String(v) })));
+    ligne.dataset.locator = s.locator;
+    this.corps.prepend(ligne);
+    while (this.corps.childElementCount > 300) this.corps.lastElementChild.remove();
   }
 
   creerPanneau() {
-    this.statut = el("div", { className: "petit" });
-    this.ts = [1, 2].map(() => el("div", { className: "petit dmr-slot" }));
-    this.diag = el("div", { className: "petit", title: "Crête du canal au-dessus du bruit, salves DMR reconnues, color code, type d'émetteur (relais, mobile, direct)" });
-    this.diag.style.color = "var(--doux)";
-    this.liste = el("ul", { className: "journal aprs-liste" });
-    const effacer = el("button", { type: "button", textContent: "Effacer" });
-    effacer.onclick = () => { this.liste.replaceChildren(); this.enCours.clear(); };
-    const texte = () => [...this.liste.children].reverse().map(li => li.textContent).join("\n");
-    const copier = el("button", { type: "button", textContent: "Copier" });
-    copier.onclick = () => navigator.clipboard?.writeText(texte()).then(() => {
-      copier.textContent = "Copié"; setTimeout(() => { copier.textContent = "Copier"; }, 1200);
-    }).catch(() => {});
-    const enregistrer = el("button", { type: "button", textContent: "Enregistrer", title: "Télécharge les appels et messages dans un fichier texte" });
-    enregistrer.onclick = () => {
-      const d = new Date(), h = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "_");
-      const a = el("a", { href: URL.createObjectURL(new Blob([texte() + "\n"], { type: "text/plain" })), download: `dmr_${h}.txt` });
-      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    const bande = el("select", { ariaLabel: "Bande", title: "Accorde le récepteur en USB sur la fréquence WSPR de la bande" });
+    bande.append(el("option", { value: "", textContent: "Bande…" }),
+      ...BANDES_WSPR.map(([nom, f]) => el("option", { value: nom, textContent: `${nom} · ${(f / 1e6).toFixed(4).replace(".", ",")}` })));
+    const suivre = () => { const b = bandeWSPR(this.ctx.frequence()); if (bande.value !== b) bande.value = b; };
+    bande.onchange = () => {
+      const f = BANDES_WSPR.find(b => b[0] === bande.value)?.[1];
+      if (!f) return;
+      this.ctx.reglerMode("USB"); this.ctx.reglerFrequence(f);
+      // La clé ne descend pas toujours en HF : l'accord est alors ramené au bord de sa plage.
+      const ici = this.ctx.frequence();
+      this.horsPortee = Math.abs(ici - f) > 1000 ? { f, ici } : null;
+      suivre();
     };
-    this.voirCsbk = el("input", { type: "checkbox", checked: this.ctx.lire("csbk", false) });
-    this.voirCsbk.onchange = () => this.ctx.ecrire("csbk", this.voirCsbk.checked);
-    const csbk = el("label", { className: "sstv-auto", title: "Affiche aussi les blocs de signalisation (CSBK) : nombreux sur certains relais" }, this.voirCsbk, "CSBK");
-    const actions = el("div", { className: "scanner-choix cw-actions" }, effacer, copier, enregistrer, csbk);
-    const contenu = el("div", { className: "cw-contenu aprs-contenu" }, this.statut, ...this.ts, this.diag, this.liste, actions);
-    const { panneau, dialogue } = panneauAgrandissable(this.ctx, { titre: DecodeurDMR.nom, id: "dmr-titre", contenu, actions,
-      tailleDefaut: 1.1, attenteTexte: "Appels affichés dans la fenêtre agrandie." });
+    const profond = el("input", { type: "checkbox", checked: this.profond });
+    profond.onchange = () => { this.profond = profond.checked; this.ctx.ecrire("profond", this.profond); };
+    const caseProfond = el("label", { title: "wsprd -d : quelques stations faibles de plus, décodage plus long" }, profond, " Profond");
+    const effacer = el("button", { type: "button", textContent: "Effacer" });
+    effacer.onclick = () => this.corps.replaceChildren();
+    const locator = el("input", { type: "text", maxLength: 6, size: 7, placeholder: "JN33KW", value: this.locator,
+      ariaLabel: "Mon locator", title: "Votre locator Maidenhead (4 ou 6 caractères) : sert au calcul des distances" });
+    locator.onchange = () => {
+      const v = locator.value.trim().toUpperCase();
+      locator.value = v;
+      this.locator = locatorValide(v) ? v : "";
+      locator.setCustomValidity(v && !this.locator ? "Locator Maidenhead attendu, par exemple JN33KW" : "");
+      this.ctx.ecrire("locator", this.locator);
+      for (const tr of this.corps.children) tr.lastElementChild.textContent = this.distance(tr.dataset.locator);
+    };
+    this.corps = el("tbody");
+    const tete = el("tr", {}, ...["UTC", "dB", "Δt", "MHz", "Dérive", "Indicatif", "Locator", "dBm", "km"]
+      .map(t => el("th", { textContent: t })));
+    const liste = el("div", { className: "wspr-liste", role: "log", ariaLive: "polite" },
+      el("table", { className: "adsb-table wspr-table" }, el("thead", {}, tete), this.corps));
+    const statut = el("div", { className: "petit" });
+    const actualiser = () => {
+      if (this.horsPortee && this.ctx.frequence() !== this.horsPortee.ici) this.horsPortee = null;   // VFO déplacé depuis
+      const reste = CYCLE_WSPR - (Date.now() % CYCLE_WSPR);
+      const prochain = `prochain cycle dans ${Math.floor(reste / 60000)} min ${String(Math.floor(reste / 1000) % 60).padStart(2, "0")} s`;
+      const texte = this.erreur ? `Erreur : ${this.erreur}`
+        : this.horsPortee ? `${(this.horsPortee.f / 1e6).toFixed(4).replace(".", ",")} MHz hors de portée de la clé : activez l’entrée HF ou indiquez un convertisseur.`
+        : !this.pret ? "Chargement du décodeur…"
+        : this.ctx.mode() !== "USB" ? "Choisissez une bande : le récepteur passe en USB sur la fréquence WSPR."
+        : Date.now() - this.dernierAudio > 1000 ? "En attente du signal audio."
+        : this.occupe ? `Décodage du cycle en cours… (${prochain})`
+        : this.audio ? `Enregistrement du cycle : ${Math.floor((Date.now() % CYCLE_WSPR) / 1000)} s sur 114${this.bilan ? ` · ${this.bilan}` : ""}`
+        : this.bilan ? `${this.bilan} · ${prochain}`
+        : `En attente d’un cycle complet : ${prochain}.`;
+      if (statut.textContent !== texte) statut.textContent = texte;
+      suivre();
+    };
+    actualiser();
+    this.minuterie = setInterval(actualiser, 500);
+    const actions = el("div", { className: "scanner-choix cw-actions" }, bande, caseProfond, effacer);
+    const pied = el("label", { className: "petit" }, "Mon locator ", locator);
+    const aide = el("small", { textContent: "Synchronisez l’horloge de l’ordinateur à la seconde près. Chaque cycle de 2 min est décodé dans les 2 min qui suivent." });
+    const contenu = el("div", { className: "cw-contenu" }, actions, liste, statut, pied, aide);
+    const { panneau, dialogue } = panneauAgrandissable(this.ctx, {
+      titre: DecodeurWSPR.nom, id: "wspr-titre", contenu, actions, tailleDefaut: 1, defiler: null,
+      attenteTexte: "Stations affichées dans la fenêtre agrandie.",
+    });
     this.dialogue = dialogue;
-    this.minuterie = setInterval(() => this.rafraichir(), 250);
-    this.rafraichir();
     return panneau;
   }
 
-  rafraichir() {
-    const m = this.moteur;
-    const texte = performance.now() - this.derniersIQ > 1500 ? "En attente des échantillons de la clé."
-      : !this.couvert ? "Le VFO est trop près du bord de la bande reçue."
-      : !m?.salves ? "Accordez le VFO sur une fréquence DMR (relais ou direct). Le mode n'a pas d'importance : le module démodule lui-même."
-      : this.enCours.size ? "Signal DMR reçu." : "Signal DMR reçu, pas d'appel en cours.";
-    if (this.statut.textContent !== texte) this.statut.textContent = texte;
-    this.ts.forEach((l, i) => { const a = this.enCours.get(i + 1), t = `${nomSlot(i + 1)} : ${a ? texteAppel(a) : "—"}`; if (l.textContent !== t) l.textContent = t; });
-    if (this.crete !== null && m) {
-      const d = `crête ${Math.round(this.crete - this.bruit)} dB · ${m.salves} salves${m.cc !== null ? ` · CC ${m.cc}` : ""}${m.source ? ` · ${m.source}` : ""}`;
-      if (this.diag.textContent !== d) this.diag.textContent = d;
-    }
+  arreter() {
+    clearInterval(this.minuterie);
+    this.fil.terminate();
+    if (this.dialogue?.open) this.dialogue.close();
   }
-
-  arreter() { clearInterval(this.minuterie); if (this.dialogue?.open) this.dialogue.close(); }
 }
 
 class Tonalites {
@@ -2087,10 +2620,10 @@ class EnregistreurIQ {
 
 class DecodeurACARS {
   static nom = "Décodeur ACARS";
-  static description = "Messages ACARS des avions et des stations sol (VHF AM, 131 MHz) : immatriculation, vol, label, texte. Fréquences préenregistrées (Europe, Amérique du Nord, Japon…) décodées ensemble.";
+  static description = "Messages ACARS des avions et des stations sol (VHF AM, 131 MHz) : immatriculation, vol, label, texte. Fréquences d’Europe (131,525 à 131,850 MHz, ou 136,750 à 136,900 MHz) décodées ensemble.";
 
   demarrer() {
-    this.choix = this.ctx.lire("liste", 0);
+    this.choix = this.ctx.lire("liste-europe", 0);   // nouvelle clé : les numéros de liste ont changé le 11/12
     if (!LISTES_ACARS[this.choix]) this.choix = 0;
     this.cle = ""; this.moteur = null; this.derniersIQ = -Infinity; this.avions = new Map(); this.tout = [];
     this.ctx.abonner("iq", (re, im, centre, taux) => this.recevoir(re, im, centre, taux));
@@ -2126,7 +2659,7 @@ class DecodeurACARS {
   creerPanneau() {
     const choix = el("select", { title: "Fréquences décodées : toutes celles de la liste qui tiennent dans la bande reçue" });
     LISTES_ACARS.forEach(([nom], i) => choix.add(new Option(nom, i, false, i === this.choix)));
-    choix.onchange = () => { this.choix = Number(choix.value); this.ctx.ecrire("liste", this.choix); };
+    choix.onchange = () => { this.choix = Number(choix.value); this.ctx.ecrire("liste-europe", this.choix); };
     const accorder = el("button", { type: "button", textContent: "Accorder", title: "Met la clé sur ces fréquences (VFO sur la première, en AM pour écouter)" });
     accorder.onclick = () => this.accorder();
     const haut = el("div", { className: "scanner-choix" }, choix, accorder);
@@ -2151,7 +2684,8 @@ class DecodeurACARS {
     this.vides.onchange = () => this.ctx.ecrire("vides", this.vides.checked);
     const vides = el("label", { className: "sstv-auto", title: "Affiche aussi les accusés et messages sans texte (label _d, essais de liaison…)" }, this.vides, "Messages vides");
     const actions = el("div", { className: "scanner-choix cw-actions" }, effacer, copier, enregistrer, vides);
-    const contenu = el("div", { className: "cw-contenu aprs-contenu" }, haut, this.statut, this.diag, this.liste, actions);
+    this.jauges = el("div", { className: "acars-jauges", title: "Niveau de chaque fréquence au-dessus du bruit (0 à 30 dB) et messages reçus ; la ligne s'allume à chaque message" });
+    const contenu = el("div", { className: "cw-contenu aprs-contenu" }, haut, this.statut, this.jauges, this.diag, this.liste, actions);
     const { panneau, dialogue } = panneauAgrandissable(this.ctx, { titre: DecodeurACARS.nom, id: "acars-titre", contenu, actions,
       tailleDefaut: 1.0, attenteTexte: "Messages affichés dans la fenêtre agrandie." });
     this.dialogue = dialogue;
@@ -2167,8 +2701,34 @@ class DecodeurACARS {
       : `Décodage de ${m.canaux.map(c => mhzACARS(c.frequence)).join(", ")} MHz.${m.dehors.length ? ` Hors de la bande : ${m.dehors.map(mhzACARS).join(", ")} MHz.` : ""}`);
     if (m?.canaux.length) {
       const avions = [...this.avions.values()].filter(t => performance.now() - t < 600000).length;
-      maj(this.diag, m.canaux.map(c => `${mhzACARS(c.frequence)} : ${Math.round((c.niveau ?? -99) - (c.bruit ?? -99))} dB, ${c.messages} msg`).join(" · ") + ` · ${avions} avion(s)`);
+      maj(this.diag, `${avions} avion(s) entendu(s) ces 10 dernières minutes`);
+    } else maj(this.diag, "");
+    this.majJauges(m?.canaux ?? []);
+  }
+  /** Une jauge par fréquence décodée : barre du niveau au-dessus du bruit, nombre de messages. */
+  majJauges(canaux) {
+    canaux = [...canaux].sort((a, b) => a.frequence - b.frequence);   // affichées par fréquence croissante
+    const cle = canaux.map(c => c.frequence).join(",");
+    if (cle !== this.cleJauges) {
+      this.cleJauges = cle; this.lignesJauges = canaux.map(() => {
+        const barre = el("span", { className: "acars-barre" }), valeur = el("span", { className: "acars-valeur" });
+        const nom = el("span", { className: "acars-f" });
+        return { ligne: el("div", { className: "acars-jauge" }, nom, el("span", { className: "acars-fond" }, barre), valeur), nom, barre, valeur, messages: -1 };
+      });
+      this.jauges.replaceChildren(...this.lignesJauges.map(j => j.ligne));
     }
+    canaux.forEach((c, i) => {
+      const j = this.lignesJauges[i], db = Math.max(0, Math.round((c.niveau ?? -99) - (c.bruit ?? -99)));
+      const nom = `${mhzACARS(c.frequence)}`, texte = `${db} dB · ${c.messages} msg`;
+      if (j.nom.textContent !== nom) j.nom.textContent = nom;
+      if (j.valeur.textContent !== texte) j.valeur.textContent = texte;
+      j.barre.style.width = `${Math.min(100, db / 30 * 100)}%`;
+      j.barre.style.background = db >= 10 ? "var(--vert)" : db >= 5 ? "var(--jaune)" : "var(--cyan)";
+      if (j.messages >= 0 && c.messages > j.messages) {   // nouveau message : la ligne s'allume
+        j.ligne.classList.remove("acars-recu"); void j.ligne.offsetWidth; j.ligne.classList.add("acars-recu");
+      }
+      j.messages = c.messages;
+    });
   }
 
   arreter() { clearInterval(this.minuterie); if (this.dialogue?.open) this.dialogue.close(); }
@@ -2422,7 +2982,7 @@ class DecodeurAIS {
       this.station = Number.isFinite(la) && Number.isFinite(lo) ? { lat: la, lon: lo } : null;
       this.ctx.ecrire("station", this.station); this.carte.station = this.station; this.carte.centrer(); this.majTableau();
     };
-    const pied = el("div", { className: "adsb-pied" },
+    const pied = el("div", { className: "adsb-pied voix-ignorer" },
       el("label", {}, "Station : lat. ", lat), el("label", {}, " lon. ", lon), placer,
       el("span", { className: "petit", textContent: "Facultatif : sert aux distances et aux cercles (reprise des modules APRS ou ADS-B si déjà saisie)." }));
     const entete = el("header", {}, titre, this.resumeCarte, el("span", { className: "adsb-boutons" }, recentrer, fermer));
@@ -2503,6 +3063,7 @@ class DecodeurAIS {
 // Vu-mètre égaliseur à LED : calcul et dessin dans vumetre.js (même calcul que modules-a-telecharger/vumetre.py).
 class Vumetre {
   static nom = "Vu-mètre égaliseur";
+  static lectureVocale = false;
   static description = "L'audio découpé en bandes de fréquence, en colonnes de LED vertes, jaunes et rouges avec crête et reflet, comme un égaliseur de chaîne hi-fi ; colonne VU du niveau global.";
   demarrer() {
     this.moteur = new MoteurVumetre(); this.dernier = -Infinity;
@@ -2541,4 +3102,180 @@ class Vumetre {
   arreter() { cancelAnimationFrame(this.anim); }
 }
 
-export const MODULES = [SMetre, Vumetre, Memoires, Enregistreur, EnregistreurIQ, Journal, Capteurs433, ModuleStereoRds, ADSB, DecodeurAIS, ScannerMemoires, ScannerFrequences, ModuleSSTV, FaxMeteo, DecodeurCW, DecodeurAPRS, DecodeurFT, DecodeurDMR, DecodeurACARS, Tonalites];
+// ---------------------------------------------------------------- correction PPM
+class CorrectionPPM {
+  static nom = "Correction PPM";
+  static description = "Mesure l'erreur de fréquence de la clé et la corrige : sur un émetteur à la fréquence connue (relais, balise, hotspot) ou par le test 4G (antennes-relais 700/800 MHz).";
+
+  demarrer() {
+    this.mesure = new MesureEcart();
+    this.derniersIQ = -Infinity; this.couvert = false;
+    this.test = null; this.capture = null; this.resultat4g = null;
+    this.ctx.abonner("iq", (re, im, centre, taux) => this.recevoir(re, im, centre, taux));
+  }
+
+  arreter() {
+    clearInterval(this.minuterie);
+    if (this.test) this.restaurer();
+  }
+
+  recevoir(re, im, centre, taux) {
+    this.derniersIQ = performance.now();
+    const cap = this.capture;
+    if (cap) {                                  // test 4G : on garde les IQ du canal
+      if (taux === FS_4G && Math.abs(cap.f - centre) + 0.6e6 < taux / 2 && (cap.centre === null || cap.centre === centre)) {
+        cap.centre = centre;
+        if (cap.saute > 0) cap.saute -= re.length;
+        else if (cap.n < DUREE_4G * FS_4G) { cap.re.push(re.slice()); cap.im.push(im.slice()); cap.n += re.length; }
+      }
+      return;
+    }
+    if (this.test) return;
+    this.couvert = this.mesure.traiter(re, im, centre, taux, this.ctx.frequence(), this.ctx.ppm(), performance.now());
+  }
+
+  conseil() {
+    const e = this.mesure.ecart(), f = this.ctx.frequence();
+    if (!e || f <= 0) return null;
+    const [hz, duree] = e;
+    return { hz, duree, cible: Math.round(this.ctx.ppm() - hz / f * 1e6) };
+  }
+
+  creerPanneau() {
+    this.lPpm = el("div"); this.lPpm.style.fontWeight = "700";
+    const aide = el("div", { className: "petit", textContent: "Sur la fréquence écoutée : accordez sur un émetteur dont la fréquence est connue (relais, balise, hotspot bien réglé) ; l'écart se mesure pendant qu'il émet." });
+    aide.style.color = "var(--doux)";
+    this.lEcart = el("div", { className: "petit" });
+    this.bCorr = el("button", { type: "button", textContent: "Corriger" });
+    this.bCorr.onclick = () => { const c = this.conseil(); if (c) this.ctx.reglerPpm(c.cible); };
+    const titre4g = el("div", { className: "petit", textContent: "Test 4G (antennes-relais 700 / 800 MHz)" });
+    titre4g.style.marginTop = "8px"; titre4g.style.fontWeight = "700";
+    this.bTest = el("button", { type: "button", textContent: "Lancer le test", title: "La clé passe environ 1 s sur chaque canal 4G (1,92 MS/s), puis fréquence, mode, taux et gain sont rétablis" });
+    this.bTest.onclick = () => this.test ? this.restaurer("Test arrêté.") : this.lancer();
+    this.bApp = el("button", { type: "button", textContent: "Appliquer", disabled: true });
+    this.bApp.onclick = () => {
+      if (this.resultat4g === null) return;
+      this.ctx.reglerPpm(Math.round(this.resultat4g)); this.bApp.disabled = true; this.bApp.textContent = "PPM bon";
+    };
+    this.lTest = el("div", { className: "petit" }); this.lTest.style.whiteSpace = "pre-line";
+    this.minuterie = setInterval(() => this.tic(), 200);
+    const panneau = el("div", {}, this.lPpm, aide, this.lEcart, el("div", { className: "scanner-choix" }, this.bCorr),
+      titre4g, el("div", { className: "scanner-choix" }, this.bTest, this.bApp), this.lTest);
+    this.tic();
+    return panneau;
+  }
+
+  tic() {
+    const ppm = this.ctx.ppm(), maj = (e, t) => { if (e.textContent !== t) e.textContent = t; };
+    maj(this.lPpm, `Correction actuelle de la clé : ${ppm >= 0 ? "+" : ""}${ppm} ppm`);
+    if (this.test) {
+      this.etapeTest();
+      maj(this.lEcart, "— (test 4G en cours)"); this.bCorr.disabled = true;
+      return;
+    }
+    const attente = texte => { maj(this.lEcart, texte); this.bCorr.disabled = true; this.bCorr.textContent = "Corriger"; };
+    if (performance.now() - this.derniersIQ > 1500) return attente("En attente des échantillons de la clé.");
+    if (!this.couvert) return attente("Le VFO est trop près du bord de la bande reçue.");
+    const c = this.conseil();
+    if (!c) return attente("En attente d'un signal (10 dB au-dessus du bruit, 1 s au moins)…");
+    const age = (performance.now() - this.mesure.t) / 1000, f = this.ctx.frequence();
+    maj(this.lEcart, `Écart : ${c.hz >= 0 ? "+" : ""}${Math.round(c.hz)} Hz (${fmtPpm(c.hz / f * 1e6)} ppm), sur ${Math.round(c.duree)} s de signal${age < 3 ? "" : `, il y a ${Math.round(age)} s`}`);
+    const ok = c.cible === ppm;
+    this.bCorr.disabled = ok;
+    this.bCorr.textContent = ok ? "PPM bon" : `Corriger : ${c.cible >= 0 ? "+" : ""}${c.cible}`;
+  }
+
+  // ------------------------------------------------------------- test 4G
+  async lancer() {
+    if (performance.now() - this.derniersIQ > 1500 || this.ctx.source()?.centreFixe) {
+      this.lTest.textContent = "Démarrez d'abord la réception sur la clé (pas sur un fichier IQ).";
+      return;
+    }
+    const c = this.ctx;
+    this.test = { f: c.frequence(), mode: c.mode(), taux: c.taux(), gain: c.gain(), ppm: c.ppm(),
+      res: new Map(), lignes: [], passe: 0, i: -1, debut: 0, calcul: false };
+    this.resultat4g = null;
+    this.bApp.disabled = true; this.bApp.textContent = "Appliquer";
+    this.bTest.textContent = "Arrêter le test";
+    if (c.taux() !== FS_4G) await c.reglerTaux(FS_4G);
+    if (this.test) this.suivante();
+  }
+
+  suivante() {
+    const t = this.test;
+    for (;;) {
+      t.i++;
+      if (t.i >= FREQS_4G.length) {
+        if (resoudrePpm(t.res, t.ppm).length >= 3 || t.passe >= 1) return this.finir();
+        t.passe = 1; t.i = -1;
+        t.lignes.push("Nouvel essai en gain automatique…");
+        this.ctx.reglerGain(null);
+        continue;
+      }
+      if (!t.res.has(FREQS_4G[t.i])) break;
+    }
+    const f = FREQS_4G[t.i];
+    this.capture = { f, centre: null, saute: Math.round(0.3 * FS_4G), re: [], im: [], n: 0 };
+    t.debut = performance.now();
+    this.ctx.reglerFrequence(f);
+    this.afficherTest(`${(f / 1e6).toFixed(0)} MHz : écoute…`);
+  }
+
+  etapeTest() {
+    const t = this.test, cap = this.capture;
+    if (!t || t.calcul || !cap) return;
+    const f = cap.f;
+    if (cap.n >= DUREE_4G * FS_4G) {
+      this.capture = null; t.calcul = true;
+      setTimeout(() => {                         // calcul (~0,1 s) hors du tic, l'interface s'affiche d'abord
+        if (this.test !== t) return;
+        const n = cap.n, re = new Float32Array(n), im = new Float32Array(n);
+        let p = 0;
+        for (let k = 0; k < cap.re.length; k++) { re.set(cap.re[k], p); im.set(cap.im[k], p); p += cap.re[k].length; }
+        const nco = new NCO(FS_4G); nco.freq = f - cap.centre;      // canal ramené à 0 Hz
+        const [d, q, k] = mesure4g(...nco.melanger(re, im));
+        if (bonne4g(q, k)) { t.res.set(f, d); t.lignes.push(`${(f / 1e6).toFixed(0)} MHz : 4G reçue, écart ${d >= 0 ? "+" : ""}${Math.round(d)} Hz`); }
+        else t.lignes.push(`${(f / 1e6).toFixed(0)} MHz : pas de 4G assez forte`);
+        t.calcul = false;
+        this.suivante();
+      }, 0);
+    } else if (performance.now() - t.debut > (t.i === 0 && t.passe === 0 ? 12000 : 6000)) {
+      this.capture = null;
+      t.lignes.push(`${(f / 1e6).toFixed(0)} MHz : pas d'échantillons à 1,92 MS/s (clé hors de la bande ?)`);
+      this.suivante();
+    }
+  }
+
+  afficherTest(enCours = "") {
+    const lignes = this.test ? [...this.test.lignes] : [];
+    this.lTest.textContent = [...lignes.slice(-6), ...(enCours ? [enCours] : [])].join("\n");
+  }
+
+  finir() {
+    const t = this.test, g = resoudrePpm(t.res, t.ppm), lignes = [...t.lignes];
+    if (g.length >= 2) {
+      const v = mediane(g), r = Math.round(v);
+      this.resultat4g = v;
+      lignes.push(`Erreur de la clé : ${fmtPpm(v)} ppm (${g.length} relais d'accord sur ${t.res.size} reçus) ; réglage conseillé : ${r >= 0 ? "+" : ""}${r}`);
+      this.bApp.disabled = r === t.ppm;
+      this.bApp.textContent = r !== t.ppm ? `Appliquer ${r >= 0 ? "+" : ""}${r}` : "PPM bon";
+    } else if (t.res.size) lignes.push("Mesures en désaccord : test à refaire (antenne, gain).");
+    else lignes.push("Aucune 4G reçue assez fort : antenne, gain, ou clé qui ne couvre pas 700–800 MHz.");
+    this.restaurer();
+    this.lTest.textContent = lignes.slice(-8).join("\n");
+  }
+
+  async restaurer(message = "") {
+    const t = this.test; this.test = null; this.capture = null;
+    if (!t) return;
+    this.bTest.textContent = "Lancer le test";
+    if (message) this.lTest.textContent = message;
+    const c = this.ctx;
+    if (c.taux() !== t.taux) await c.reglerTaux(t.taux);
+    c.reglerGain(t.gain);
+    c.reglerMode(t.mode);
+    c.reglerFrequence(t.f);
+  }
+}
+
+export const MODULES = [SMetre, Vumetre, Memoires, Enregistreur, EnregistreurIQ, Journal, Capteurs433, ModuleStereoRds, ADSB, DecodeurAIS, ScannerFrequences, ModuleSSTV, FaxMeteo, DecodeurCW, DecodeurRTTYModule, DecodeurAPRS, DecodeurFT, DecodeurWSPR, DecodeurACARS, Tonalites, CorrectionPPM];

@@ -61,7 +61,12 @@ Les abonnements faits avec `self.abonner()` sont retirés automatiquement au ret
 | `taux() -> int`               | taux d'échantillonnage actuel (échantillons/s)              |
 | `regler_taux(taux: int)`      | changer l'échantillonnage, la source redémarre (**thread de l'interface**) |
 | `gains() -> list[float]`      | paliers de gain de la clé (dB), liste vide sans clé         |
+| `gain() -> float \| None`      | gain de la clé en dB, `None` en automatique |
 | `regler_gain(g: float \| None)` | gain en dB, ou `None` pour l'automatique (**thread de l'interface**) |
+| `module(nom) -> Module \| None` | instance d'un module actif, par son nom affiché |
+| `activer_module(nom) -> Module \| None` | active un module installé (panneau compris), None s'il manque (**thread de l'interface**) |
+| `ppm() -> int`                 | correction de fréquence de la clé (ppm) |
+| `regler_ppm(ppm: int)`        | changer la correction, comme le panneau (**thread de l'interface**) |
 | `dossier_donnees(nom) -> Path`| dossier propre au module, créé si besoin (`~/.config/sdr-modulaire/donnees/<nom>`) |
 
 ## Règles à respecter
@@ -122,7 +127,6 @@ Certains modules ne sont pas fournis avec l'application (dossier `modules-a-tele
 | Fichier   | Ce qu'il fait |
 |-----------|---------------|
 | `adsb.py` | avions sur 1090 MHz (2,4 MS/s), carte radar dans une fenêtre séparée ; montre un décodage lourd dans un fil à part et `regler_taux` |
-| `scanner_memoires.py` | balayage des mémoires ; montre une machine à états menée par un `QTimer` qui pilote le récepteur |
 | `scanner_frequences.py` | balayage d'une plage ; montre un seuil relatif au bruit (médiane des derniers pas) |
 | `sstv.py` | abonnement `audio`, traitement lourd dans un fil avec une `Queue`, image affichée par `QTimer` ; décodeur testable sans Qt (`tests/test_sstv.py`) |
 | `pilotage_rigctl.py` | serveur réseau dans un fil à part, ordres passés à l'interface par une file ; compatible rigctld (Gpredict) |

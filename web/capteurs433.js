@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Capteurs Nexus et Rubicson : OOK, codage de la durée entre impulsions.
+// Sondes Auriol HG02832 (Lidl, aussi HG05124A-DCF, Rubicson 48957) : OOK, codage de la durée des impulsions.
 export const TAUX_CAPTEURS = 120_000;
 
 function crcRubicson(octets) {
@@ -37,6 +38,29 @@ function lireMesures(bits) {
   };
 }
 
+function crcAuriol(octet) {
+  let crc = 0x53 ^ octet;
+  for (let i = 0; i < 8; i++) crc = ((crc << 1) ^ (crc & 0x80 ? 0x31 : 0)) & 255;
+  return crc;
+}
+
+// 40 bits ID:8 HUM:8 B:1 BOUTON:1 CH:2 TEMP:12 CRC:8, impulsion longue = 1 (format de rtl_433).
+function lireAuriol(bits) {
+  if (bits.length !== 40) return null;
+  const b = [0, 8, 16, 24, 32].map(i => parseInt(bits.slice(i, i + 8), 2));
+  if (crcAuriol(b[0] ^ b[1] ^ b[2] ^ b[3]) !== b[4] || b[1] > 100) return null;
+  const temperatureBrute = ((b[2] & 0x0f) << 8) | b[3];
+  return {
+    trame: bits,
+    identifiant: b[0],
+    canal: ((b[2] >> 4) & 3) + 1,
+    modele: "Auriol-HG02832",
+    temperature: (temperatureBrute >= 2048 ? temperatureBrute - 4096 : temperatureBrute) / 10,
+    humidite: b[1],
+    pile: !(b[2] & 0x80),
+  };
+}
+
 export class DecodeurOOK433 {
   constructor(emettre) {
     this.emettre = emettre;
@@ -48,6 +72,8 @@ export class DecodeurOOK433 {
     this.impulsionValide = false;
     this.bits = "";
     this.derniere = null;
+    this.bitsAuriol = "";
+    this.derniereAuriol = null;
   }
 
   traiter(re, im) {
@@ -59,6 +85,14 @@ export class DecodeurOOK433 {
       this.duree++;
       this.instant++;
       if (haut !== this.haut) {
+        if (haut && this.duree > 110) this.finAuriol();   // silence > 0,9 ms : fin des données Auriol
+        if (!haut) {
+          // Auriol : impulsion de 252 µs = 0, 612 µs = 1, 860 µs = synchro (les données suivent).
+          if (this.duree >= 20 && this.duree <= 52) this.bitsAuriol += "0";
+          else if (this.duree >= 58 && this.duree <= 92) this.bitsAuriol += "1";
+          else this.bitsAuriol = "";
+          if (this.bitsAuriol.length > 48) this.bitsAuriol = "";
+        }
         if (haut && this.impulsionValide) {
           // Une période basse d'environ 1 ms représente 0, environ 2 ms représente 1.
           if (this.duree >= 66 && this.duree <= 174) this.bits += "0";
@@ -74,11 +108,23 @@ export class DecodeurOOK433 {
       }
       // Un silence prolonge la dernière impulsion et marque la fin de la trame.
       if (!this.haut && this.duree === 360) {
+        this.finAuriol();
         if (this.impulsionValide) this.finTrame();
         this.bits = "";
         this.impulsionValide = false;
       }
     }
+  }
+
+  finAuriol() {
+    // les 40 derniers bits : une impulsion de préambule lue comme bit peut précéder la synchro
+    const mesure = lireAuriol(this.bitsAuriol.slice(-40));
+    this.bitsAuriol = "";
+    if (!mesure) return;
+    // la sonde répète sa trame une dizaine de fois en 1 s : une seule annonce par salve
+    const recente = this.derniereAuriol?.trame === mesure.trame && this.instant - this.derniereAuriol.instant < TAUX_CAPTEURS * 2;
+    this.derniereAuriol = { trame: mesure.trame, instant: this.instant };
+    if (!recente) this.emettre(mesure);
   }
 
   finTrame() {

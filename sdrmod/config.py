@@ -40,8 +40,14 @@ class Reglages:
     convertisseur: float = 0.0          # décalage d'un convertisseur HF en Hz (Ham It Up : 125e6), 0 sans
     bias_t: bool = False
     son_pc_entree: str = ""             # entrée son de la source « Son du PC » ; vide = par défaut
-    ic7300_hote: str = ""               # PC de la radio, demandé au premier choix (serveur IC-7300, PipeWire-Pulse TCP 4713)
-    frequence_sdr: list = field(default_factory=list)  # [centre, decalage] de la clé, gardés pendant l'IC-7300
+    rtl_tcp_hote: str = ""              # serveur rtl_tcp (machine[:port], 1234 par défaut)
+    son_reseau_hote: str = ""           # PC dont on lit le son (PipeWire-Pulse TCP, machine[:port], 4713)
+    son_reseau_entree: str = ""         # entrée son sur ce PC distant ; vide = par défaut
+    fichier_audio: str = ""             # WAV rejoué par la source « Fichier audio »
+    sources_perso: list = field(default_factory=list)   # sources nommées (Gestion des sources) :
+                                        # {"nom", "type", "entree", "hote", "chemin"}
+    sources_creees: bool = False        # sources nommées déjà tirées des anciens réglages
+    source_perso: str = ""              # nom de la source nommée en service
 
     mode: str = "NFM"
     largeurs: dict = field(default_factory=dict)   # bande passante mémorisée par mode
@@ -49,11 +55,11 @@ class Reglages:
     squelch: float = -120.0             # dBFS ; -120 = ouvert
     volume: float = 0.5
     pas: int = 12_500
-    pas_ic7300: int = 100               # pas d'accord avec la source IC-7300 (HF)
 
     taille_fft: int = 4096
     moyennage: float = 0.5
     zoom: float = 0.0                   # largeur affichée par le spectre (Hz), 0 = toute la bande
+    vfo_milieu: bool = True             # spectre et waterfall centrés sur le VFO (70 % de la bande au plus)
     zoom_audio: float = 4000.0          # source audio : spectre affiché de 0 à cette fréquence (Hz)
     niveau_min: float = -110.0
     niveau_max: float = -40.0
@@ -62,6 +68,7 @@ class Reglages:
     geometrie: str = ""
     etat_fenetre: str = ""
     etat_modules: str = ""          # disposition des modules dans la colonne de droite (qui défile)
+    largeur_modules: int = 480      # largeur de la colonne des modules (px), réglée à la souris
 
     @property
     def frequence(self) -> float:

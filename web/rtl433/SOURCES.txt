@@ -1,0 +1,2 @@
+rtl433.js / rtl433.wasm : rtl_433 25.12 (https://github.com/merbanan/rtl_433, GPL-2.0-or-later)
+compilé avec Emscripten par rtl433-wasm/construire.sh ; couche d'entrée : rtl433-wasm/wasm433.c

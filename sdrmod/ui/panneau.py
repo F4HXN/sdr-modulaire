@@ -34,10 +34,10 @@ class PanneauReglages(QWidget):
     largeur_change = Signal(float)
     agc_change = Signal(bool)
     squelch_change = Signal(float)
-    volume_change = Signal(float)
     fft_change = Signal(int)
     moyennage_change = Signal(float)
     zoom_change = Signal(float)
+    vfo_milieu_change = Signal(bool)
     niveaux_change = Signal(float, float)
     auto_echelle = Signal()
 
@@ -45,7 +45,6 @@ class PanneauReglages(QWidget):
         super().__init__(parent)
         self._gains: list[float] = []
         self.unite_gain = "dB"
-        self.squelch_radio = False      # source IC-7300 : le squelch est le SQL de la radio (en %)
         racine = QVBoxLayout(self)
 
         # --- Matériel détecté
@@ -154,9 +153,6 @@ class PanneauReglages(QWidget):
         f.addRow("Niveau canal", self.niveau)
         self.squelch.valueChanged.connect(self._emettre_squelch)
 
-        self.volume = _curseur(0, 100, int(r.volume * 100))
-        self.volume.valueChanged.connect(lambda v: self.volume_change.emit(v / 100))
-        f.addRow("Volume", self.volume)
         racine.addWidget(g)
 
         # --- Affichage
@@ -174,6 +170,12 @@ class PanneauReglages(QWidget):
         self._zooms_pour(r.taux, r.zoom)
         self.zoom.currentIndexChanged.connect(lambda _: self.zoom_change.emit(float(self.zoom.currentData() or 0)))
         f.addRow("Largeur", self.zoom)
+        self.vfo_milieu = QCheckBox("VFO au milieu")
+        self.vfo_milieu.setChecked(r.vfo_milieu)
+        self.vfo_milieu.setToolTip("Spectre et waterfall centrés sur la fréquence écoutée (70 % de la bande au "
+                                   "plus) ; la clé est réaccordée quand le VFO s'éloigne")
+        self.vfo_milieu.toggled.connect(self.vfo_milieu_change)
+        f.addRow("", self.vfo_milieu)
 
         self.moyennage = _curseur(0, 95, int(r.moyennage * 100))
         self.moyennage.valueChanged.connect(lambda v: self.moyennage_change.emit(v / 100))
@@ -280,22 +282,6 @@ class PanneauReglages(QWidget):
         self.sat_lbl.setText("aucune" if taux < 1e-4 else f"{100 * taux:.2f} %".replace(".", ","))
         self.sat_lbl.setStyleSheet("color: #ff5252; font-weight: bold" if taux > 5e-4 else "")
 
-    def mode_ic7300(self, actif: bool, squelch: float) -> None:
-        """Source IC-7300 : squelch et gain RF sont ceux de la radio ; sinon retour aux réglages locaux."""
-        self.squelch_radio = actif
-        self.squelch.setToolTip("SQL de l'IC-7300 : à gauche ouvert, à droite 100 %. Les haut-parleurs "
-                                "suivent le squelch de la radio, les modules reçoivent toujours le son."
-                                if actif else "")
-        self.gain_auto.setText("Radio" if actif else "Auto")
-        self.gain_auto.setToolTip("Coché : le gain RF réglé sur la radio n'est pas touché" if actif else "")
-        if actif:
-            self.gain_auto.blockSignals(True)
-            self.gain_auto.setChecked(False)
-            self.gain_auto.blockSignals(False)
-        else:
-            self.unite_gain = "dB"
-        self.afficher_squelch(squelch)
-
     def afficher_squelch(self, valeur: float) -> None:
         """Position du curseur de squelch sans rien émettre."""
         self.squelch.blockSignals(True)
@@ -344,7 +330,7 @@ class PanneauReglages(QWidget):
     def _maj_libelles(self) -> None:
         g = self.gain_actuel()
         if g is None:
-            self.gain_lbl.setText("radio" if self.squelch_radio else "auto")
+            self.gain_lbl.setText("auto")
         elif self.unite_gain == "%":
             self.gain_lbl.setText(f"{g:.0f} %")
         else:
@@ -353,8 +339,6 @@ class PanneauReglages(QWidget):
         s = self.squelch.value()
         if s <= -120:
             self.squelch_lbl.setText("ouvert")
-        elif self.squelch_radio:
-            self.squelch_lbl.setText(f"{round((s + 120) / 1.2)} %")
         else:
             self.squelch_lbl.setText(f"{s} dBFS")
         self.n_lbl.setText(f"{self.n_min.value()} … {self.n_max.value()} dBFS")

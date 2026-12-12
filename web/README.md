@@ -9,25 +9,33 @@ le traitement dans le navigateur. En ligne : https://rtl-sdr.fr/sdr-web.html
 | `dsp.js`        | NCO, filtres décimants à état, FFT, démodulateurs, AGC      | MIT |
 | `audio.js`      | sortie audio (AudioWorklet, tampon circulaire)              | MIT |
 | `simulation.js` | source simulée (émetteurs fictifs), plus proposée dans la page : sert au développement | MIT |
-| `modules.js`    | modules à chaud : S-mètre, vu-mètre égaliseur, mémoires, enregistreurs WAV et IQ, journal, capteurs 433 MHz, stéréo et RDS, ADS-B, AIS (navires), scanners de mémoires et de fréquences, décodeurs SSTV, fax météo, FT8, FT4, DMR et ACARS, tonalités CTCSS et DTMF | MIT |
+| `modules.js`    | modules à chaud : S-mètre, vu-mètre égaliseur, mémoires, enregistreurs WAV et IQ, journal, capteurs 433 MHz, stéréo et RDS, ADS-B, AIS (navires), scanners de mémoires et de fréquences, décodeurs SSTV, fax météo, CW, RTTY, APRS, FT8, FT4, WSPR et ACARS, tonalités CTCSS et DTMF, correction PPM | MIT |
 | `ft8-worker.js` | décode les créneaux UTC FT8 (15 s) ou FT4 (7,5 s) depuis l’audio USB, sans bloquer l’interface | MIT |
 | `ft8-lib/` | moteur WebAssembly ft8_lib pour le décodage FT8 et FT4 | voir `ft8-lib/LICENSE.txt` |
 | `sstv.js`       | décodeur SSTV (Martin, Scottie, Robot, PD) : VIS, calage des lignes sur les tops de synchro ; même algorithme que `modules-a-telecharger/sstv.py` | MIT |
-| `capteurs433.js` | décodeur OOK des sondes Nexus-T, Nexus-TH et Rubicson (433,92 MHz) | MIT |
+| `capteurs433.js` | décodeur OOK des sondes Nexus-T, Nexus-TH, Rubicson et Auriol HG02832 (433,92 MHz), en plus de rtl_433 | MIT |
 | `adsb.js`       | ADS-B : démodulation Mode S, CRC-24, positions CPR, suivi des avions | MIT |
-| `dmr.js`        | DMR (données) : synchros, Golay, BPTC, Reed-Solomon, LC intégré, alias, treillis 3/4, CRC-32 ; même algorithme que `modules-a-telecharger/decodeur_dmr.py` | MIT |
 | `ais.js` | AIS : démodulation GMSK 9 600 bauds, HDLC, CRC, messages (positions, identité, stations, aides) ; même algorithme que `modules-a-telecharger/decodeur_ais.py` | MIT |
 | `fax-meteo.js` | fax météo (WEFAX) : signaux de départ et d'arrêt, phasage, pente, lignes ; même algorithme que `modules-a-telecharger/fax_meteo.py` | MIT |
 | `acars.js` | ACARS : démodulation MSK cohérente, trame, CRC-16 et correction, plusieurs fréquences ensemble ; même algorithme que `modules-a-telecharger/decodeur_acars.py` | MIT |
 | `enregistreur-iq.js` | enregistreur IQ : WAV 8 bits à la SDR# (bloc `auxi`), source « fichier » pour la relecture ; même format que `modules-a-telecharger/enregistreur_iq.py` | MIT |
 | `vumetre.js` | vu-mètre égaliseur à LED : bandes de l'audio par FFT, échelle automatique, balistique et dessin ; même calcul que `modules-a-telecharger/vumetre.py` | MIT |
 | `tonalites.js`  | CTCSS (DFT sur 2 s, interpolation, 52 tonalités normalisées), DTMF (Goertzel) et 1750 Hz ; même algorithme que `modules-a-telecharger/tonalites.py` | MIT |
+| `rtty.js` | décodeur RTTY (Baudot ITA2), filtres adaptés et correction automatique du seuil ; même algorithme que `modules-a-telecharger/decodeur_rtty.py` | MIT |
+| `wsprd-worker.js` | décodeur WSPR : cycles de 2 min ramenés à 12 kHz et passés à `wsprd/` dans un fil à part | GPL-3.0-or-later |
+| `wsprd/` | wsprd de WSJT-X compilé en WebAssembly (voir `wsprd/SOURCES.txt`) | GPL-3.0 |
+| `rtl433-worker.js` | capteurs 433 MHz : fait tourner `rtl433/` dans un fil à part sur les IQ à 240 kHz | MIT |
+| `rtl433/` | rtl_433 25.12 compilé en WebAssembly (voir `rtl433/SOURCES.txt`) | GPL-2.0-or-later |
+| `annonces/` | annonces vocales enregistrées (MP3 et leurs repères JSON) | — |
+| `signalement.html` | formulaire « Signaler un bug » de la page | MIT |
+| `ppm.js` | correction ppm : écart d'un émetteur connu sur la fréquence écoutée, test 4G (préfixe cyclique, repli de 15 kHz levé par plusieurs relais) ; même calcul que `modules-a-telecharger/correction_ppm.py` (vérifié par `tests/test_correction_ppm_web.py`) | MIT |
 | `carte-adsb.js` | carte radar des avions, des stations APRS et des navires AIS (canevas)                              | MIT |
 | `carte-monde.js` | côtes et frontières du monde (Natural Earth, domaine public), chargé à l'ouverture de la carte | domaine public |
 | `fm-stereo.js`  | décodage stéréo (pilote 19 kHz) et RDS de la FM large bande  | MIT |
 | `app.js`        | interface, spectre, chute d'eau, bus des modules            | MIT |
 
 La page HTML qui les assemble est celle du site (`sdr-web.html`), qui charge ces fichiers depuis `sdr-web/`.
+Ce dossier est une copie exacte de `sdr-web/` du site (hors ce README) : la source de référence est le dépôt du site ; recopier après chaque changement.
 
 Contraintes : Chrome, Edge ou Opera (WebUSB), page en HTTPS ou `localhost`.
 

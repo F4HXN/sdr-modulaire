@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Fax météo (WEFAX) pour SDR Modulaire : les cartes météo des stations en ondes courtes.
 
-Repris du décodeur de l'application IC-7300 Scope (wefax.py, même auteur), avec la même liste de stations.
 Standard des stations (DWD Pinneberg, Northwood, Athènes, Boston…) : 120 lignes par minute, IOC 576
 (1 810 points par ligne), modulation de fréquence ±400 Hz autour de la fréquence annoncée (noir en
 dessous, blanc au-dessus : 1 500 / 2 300 Hz en USB avec la radio 1,9 kHz plus bas). Une carte commence
@@ -40,7 +39,7 @@ TONALITE_DB = 23                 # alternance de départ / d'arrêt au-dessus du
 N_FFT = 16_384                   # analyse des tonalités : 1 s complétée de zéros (0,73 Hz par case)
 DECALAGE_USB = 1900              # en USB, la radio se règle 1,9 kHz sous la fréquence annoncée
 
-# Stations (120 lignes/min, IOC 576) : nom, fréquence annoncée en Hz — même liste que IC-7300 Scope.
+# Stations (120 lignes/min, IOC 576) : nom, fréquence annoncée en Hz.
 STATIONS = [
     ("DWD Pinneberg (Allemagne)", 3_855_000), ("DWD Pinneberg (Allemagne)", 7_880_000),
     ("DWD Pinneberg (Allemagne)", 13_882_500),

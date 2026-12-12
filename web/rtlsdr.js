@@ -102,7 +102,13 @@ export class CleRtlSdr {
   // ------------------------------------------------ ouverture
   async ouvrir(taux, centre) {
     const u = this.usb;
-    await u.open();
+    try { await u.open(); }
+    catch (e) {
+      // « Access denied » : le système refuse l'accès à la clé (navigateur en snap sans raw-usb, droits udev, autre programme)
+      throw new Error("Le système refuse l'accès à la clé. Linux : navigateur installé en snap → sudo snap connect brave:raw-usb "
+        + "(ou chromium:raw-usb), puis relancer le navigateur ; sinon installer le paquet rtl-sdr (règle udev) et rebrancher la clé. "
+        + "Windows : pilote WinUSB avec Zadig. Fermez aussi les autres logiciels qui l'utilisent. Voir « Problèmes fréquents » sous le récepteur. Détail : " + e.message);
+    }
     if (u.configuration === null) await u.selectConfiguration(1);
     try { await u.claimInterface(0); }
     catch (e) {
@@ -302,11 +308,12 @@ export class CleRtlSdr {
     const piste = freq <= 177500000 ? 0x1c : freq <= 184500000 ? 0x18 : freq <= 191500000 ? 0x14 : freq <= 198500000 ? 0x10
       : freq <= 205500000 ? 0x0c : freq <= 219500000 ? 0x08 : freq < 300000000 ? 0x04 : 0x1c;
     await this.tEcrire(0x1d, t | piste);
-    // filtres VHF / UHF
+    // filtres d'entrée, comme librtlsdr : VHF (< 300 MHz), UHF (≤ 862 MHz), bande L / GPS au-delà
+    // (sans la bande L, le filtre UHF reste en service à 1090 MHz et l'ADS-B ne reçoit presque rien)
     t = await this.tLire(0x07);
     await this.tEcrire(0x07, freq < 300000000 ? (t | 0x10) : (t & 0xef));
     t = await this.tLire(0x14);
-    await this.tEcrire(0x14, freq < 300000000 ? (t & 0x1f) : ((t & 0x1f) | 0x40));
+    await this.tEcrire(0x14, freq < 300000000 ? (t & 0x1f) : freq <= 862000000 ? ((t & 0x1f) | 0x40) : ((t & 0x1f) | 0x20));
     // diviseur et VCO
     const table = [[37084000, 96, 0x82, 0x00], [55625000, 64, 0x02, 0x02], [74167000, 48, 0x42, 0x00], [111250000, 32, 0x82, 0x02],
       [148334000, 24, 0x22, 0x00], [222500000, 16, 0x42, 0x02], [296667000, 12, 0x12, 0x00], [445000000, 8, 0x22, 0x02],

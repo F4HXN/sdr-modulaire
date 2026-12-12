@@ -2,7 +2,7 @@ import numpy as np
 from scipy import signal
 
 from ..dsp import FIR, IIR, passe_bas
-from .base import Demodulateur
+from .base import Demodulateur, excursion_hz, lisser, plafonner, presence_fm
 
 
 def _discriminateur(y: np.ndarray, precedent: complex) -> tuple[np.ndarray, complex]:
@@ -27,6 +27,10 @@ class NFM(Demodulateur):
         y = self.filtre.traiter(x)
         self._mesurer(y)
         d, self._prec = _discriminateur(y, self._prec)
+        nominal = 5.0 if self.largeur >= 20_000 else 2.5
+        self.presence = lisser(self.presence, presence_fm(y))
+        self.modulation = plafonner({"type": "FM", "valeur": excursion_hz(d, self.fs) / 1000, "nominal": nominal,
+                                     "max": nominal * 1.6, "unite": "kHz"}, self.presence)
         audio = d * (self.fs / (2 * np.pi * self.excursion))
         return (self.passe_bas_audio.traiter(audio) * 0.5).astype(np.float32)
 
@@ -55,6 +59,9 @@ class WFM(Demodulateur):
     def traiter(self, x: np.ndarray) -> np.ndarray:
         self._mesurer(x)
         d, self._prec = _discriminateur(x, self._prec)
+        self.presence = lisser(self.presence, presence_fm(x, 4))
+        self.modulation = plafonner({"type": "FM", "valeur": excursion_hz(d, self.fs, 4) / 1000, "nominal": 75.0,
+                                     "max": 100.0, "unite": "kHz"}, self.presence)
         audio = d * (self.fs / (2 * np.pi * self.excursion))
         audio, self._desaccent_zi = signal.lfilter(self._desaccent_b, self._desaccent_a, audio,
                                                    zi=self._desaccent_zi)
