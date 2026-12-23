@@ -19,11 +19,14 @@ Le module **Mémoires** gère les fréquences favorites : tableau numéroté, tr
 Groupes : bouton **Groupes…** (créer, même vide, renommer — ses mémoires suivent, un nom déjà pris réunit les deux —,
 supprimer — ses mémoires restent, sans groupe —, monter / descendre), clic droit sur la sélection pour la ranger dans un
 groupe (ou un nouveau, ou sans groupe), filtre « Sans groupe ». Ordre et groupes vides gardés dans `groupes.json`.
-Scan (comme dans SDR Web) : une case devant chaque mémoire, cochée par défaut. **Scan canaux** parcourt les
-mémoires cochées (0,35 s chacune), s'arrête quand le niveau dépasse le bruit mesuré de la marge
-réglable (10 dB par défaut) et reprend 3 s après la fin du signal. Le scan ne parcourt que les mémoires affichées
-(groupe choisi, recherche) ; la liste suit le scan (mémoire scannée en cyan, signal entendu en vert) et le canal
-s'affiche à côté de la fréquence.
+Mode **DMR** : une mémoire DMR garde aussi le slot et le TG ; rappelée, elle règle le récepteur en NFM et active
+le module Voix DMR sur ce slot et ce TG (ajoutée pendant une écoute DMR, elle reprend le slot et le TG en cours).
+Scans (comme dans SDR Web) : une case devant chaque mémoire, cochée par défaut. **Scan canaux** parcourt les
+mémoires cochées autres que DMR (0,35 s chacune), s'arrête quand le niveau dépasse le bruit mesuré de la marge
+réglable (10 dB par défaut) et reprend 3 s après la fin du signal. **Scan TG** parcourt les fréquences des mémoires
+DMR cochées (2 s chacune) en faisant écouter à Voix DMR tous leurs TG à la fois, et reste sur un appel entendu puis
+3 s encore. Les scans ne parcourent que les mémoires affichées (groupe choisi, recherche) ; la liste suit le scan
+(fréquence écoutée en cyan, appel entendu en vert) et le canal s'affiche à côté de la fréquence.
 
 À télécharger (Modules → Ajouter des modules…) :
 
@@ -65,6 +68,13 @@ s'affiche à côté de la fréquence.
   repliés sur plusieurs lignes, colonnes secondaires (dérive, Δt, dBm, fréquence, km) masquées quand la place manque,
   largeur partagée entre les colonnes ; agrandi par l'icône de sa barre de titre, le texte suit la taille de la fenêtre.
   Test : `tests/test_decodeur_wspr.py`.
+- **Voix DMR** : la voix des appels DMR (relais et direct) sur la fréquence du VFO, quel que soit le mode, avec le
+  décodeur du Récepteur DMR (burst A suivi à ±8 symboles : pas de coupures). Choix du slot et du groupe (TG) écoutés,
+  volume, timbre (Clair, Normal, Doux, Très doux) ; le son du récepteur est coupé (bouton Muet) pendant l'écoute et
+  rétabli au retrait du module. Journal des appels (slot, CC, TG, ID, alias, durée, écouté / filtré / chiffré) ;
+  clic sur l'ID ou l'alias : fiche RadioID.net, double-clic sur un groupe : écouter ce TG. Appels chiffrés muets.
+  Vocodeur AMBE+2 intégré pour Linux x86-64 (mbelib-neo 2.6.13, GPL ; recette dans `outils/vocodeur_dmr/`) ; une
+  `libmbe-neo.so` placée dans `~/.config/sdr-modulaire/lib/` passe avant, la libmbe du système sert à défaut. Essayé sur un hotspot (TG 91) : 45 s de voix sur 60 s, aucune trame en erreur, ~20 % d'un cœur.
 - **Correction PPM** (intégrée à l'application depuis le 12/12/2026, ce n'est plus un module : en bas du panneau Réglages,
   cadre « Erreur de la clé », bouton repliable « Mesurer l'erreur de la clé », la mesure ne tourne que volet ouvert) :
   mesure l'erreur de fréquence de la clé et la corrige.
@@ -138,7 +148,7 @@ s'affiche à côté de la fréquence.
   | `sdr/etat` | `en ligne` ou `hors ligne` (retenu, testament MQTT) |
   | `sdr/recepteur` | `frequence` (Hz), `mode` (retenu) |
   | `sdr/niveau` | `niveau_dbfs`, `maximum_dbfs`, toutes les 10 s au départ |
-  | `sdr/decodage/<module>` | `aprs`, `ais`, `adsb`, `acars`, `pocsag`, `ft`, `wspr`, `cw`, `rtty`, `psk`, `olivia`, `tonalites`, `sstv`, `capteurs433`, `rds` |
+  | `sdr/decodage/<module>` | `aprs`, `ais`, `adsb`, `acars`, `pocsag`, `ft`, `wspr`, `cw`, `rtty`, `psk`, `olivia`, `tonalites`, `voix_dmr`, `sstv`, `capteurs433`, `rds` |
 
   CW, RTTY, PSK et Olivia : une ligne par message (4 s de silence, ou 200 caractères). ADS-B : l'état de chaque avion toutes les 10 s.
   SSTV : le mode et la taille, sans l'image. Pas de message pour le fax météo.

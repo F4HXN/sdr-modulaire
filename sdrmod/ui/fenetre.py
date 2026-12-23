@@ -645,6 +645,7 @@ class FenetrePrincipale(QMainWindow):
         if mode not in self.modes:
             return
         r = self.reglages
+        self._entree_dmr(mode)
         r.mode = mode
         classe = self.modes[mode]
         largeur = r.largeurs.get(mode, classe.largeur_defaut)
@@ -655,6 +656,31 @@ class FenetrePrincipale(QMainWindow):
             self.c_mode.setCurrentText(mode)
             self.c_mode.blockSignals(False)
         self._maj_vfo()
+        QTimer.singleShot(0, self._voix_dmr)
+
+    MODULE_DMR = "Voix DMR"
+
+    def _entree_dmr(self, mode: str) -> None:
+        """Avant un changement de mode : en entrant en DMR, retenir si Voix DMR était déjà actif."""
+        if mode == "DMR" and self.reglages.mode != "DMR":
+            self._dmr_deja = self.MODULE_DMR in self.modules.actifs
+
+    def _voix_dmr(self) -> None:
+        """Mode DMR : le module Voix DMR joue la voix. Activé avec le mode ; en quittant le mode, retiré
+        s'il n'était pas là avant (sinon il couperait les haut-parleurs en NFM)."""
+        dmr = self.reglages.mode == "DMR"
+        nom = self.MODULE_DMR
+        if dmr and nom not in self.modules.actifs:
+            if nom not in self.modules.classes:
+                self.modules.decouvrir()
+            if not (nom in self.modules.classes and self.activer_module(nom, silencieux=True)):
+                self.statusBar().showMessage(
+                    "Mode DMR : installez le module « Voix DMR » (Modules → Ajouter des modules…) "
+                    "pour entendre la voix", 8_000)
+        elif not dmr and not getattr(self, "_dmr_deja", True) and nom in self.modules.actifs:
+            self.desactiver_module(nom)
+        if not dmr:
+            self._dmr_deja = True
 
     def afficher_canal(self, texte: str | None) -> None:
         """Texte affiché à côté de la fréquence (None ou vide : rien)."""
@@ -1064,6 +1090,10 @@ class FenetrePrincipale(QMainWindow):
             self.dock_modules.show()
             self._ajuster_docks_plus_tard()
         self.statusBar().showMessage(f"Module « {nom} » ajouté", 3_000)
+        # Un décodeur audio ne sert à rien en DMR : il prend son mode (pas au démarrage, qui est silencieux).
+        conseil = getattr(type(instance), "mode_conseille", None)
+        if not silencieux and conseil and self.reglages.mode == "DMR" and conseil in self.modes:
+            self.regler_mode(conseil)
         return True
 
     def eventFilter(self, objet, ev) -> bool:

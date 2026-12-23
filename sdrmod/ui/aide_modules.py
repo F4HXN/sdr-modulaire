@@ -73,6 +73,10 @@ AIDE_MODULES = {
         "Choisis la station : la réception démarre et s'accorde toute seule.", "La carte se dessine ligne par ligne, en une dizaine de minutes.",
         "Carte déjà commencée ? Clique sur <b>Démarrer</b>."],
         "Marche avec une radio reliée par le son, une clé ou un convertisseur qui reçoit les ondes courtes."),
+    "Voix DMR": ("Fait entendre la voix des appels DMR (relais et hotspots).", [
+        "Accorde-toi sur la fréquence du relais ou du hotspot.", "Choisis le <b>slot</b> et le <b>groupe</b> (TG), ou <b>Tous</b>.",
+        "<b>Double-clic</b> sur un groupe du journal pour l'écouter."],
+        "Les appels chiffrés restent muets. Le vocodeur est intégré."),
     "Tonalités CTCSS et DTMF": ("Trouve la tonalité d'accès d'un relais et les codes DTMF.", [
         "Accorde-toi sur le relais.", "Attends qu'une station parle : la tonalité s'affiche en 2 secondes environ."], ""),
     "Scanner de fréquences": ("Cherche des signaux entre deux fréquences.", [

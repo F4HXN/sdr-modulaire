@@ -13,6 +13,32 @@ Présentation : <https://rtl-sdr.fr/sdr-modulaire.html> · version navigateur : 
 
 ## Installer
 
+### Le plus simple : l'AppImage
+
+Un seul fichier, avec tout dedans : Python, le pilote RTL-SDR Blog (clé V4 comprise), `rtl_433`, DeepCW, le vocodeur DMR et
+tous les modules. Pour un PC 64 bits (x86-64) sous Ubuntu 22.04, Debian 12, Fedora ou plus récent.
+
+1. Télécharge **SDR-Modulaire-0.1.0-x86_64.AppImage** (162 Mo) sur
+   [GitHub](https://github.com/F4HXN/sdr-modulaire/releases/tag/v0.1.0) ou sur
+   [rtl-sdr.fr](https://rtl-sdr.fr/telechargements/SDR-Modulaire-0.1.0-x86_64.AppImage).
+2. Rends-le exécutable (clic droit → Propriétés, ou la commande ci-dessous) et lance-le :
+
+   ```bash
+   chmod +x SDR-Modulaire-0.1.0-x86_64.AppImage
+   ./SDR-Modulaire-0.1.0-x86_64.AppImage
+   ```
+
+3. Si la clé est refusée faute de droits, une seule fois par PC, puis débranche et rebranche la clé :
+
+   ```bash
+   ./SDR-Modulaire-0.1.0-x86_64.AppImage --installer-regles-usb
+   ```
+
+Seul WSJT-X reste à installer à part, pour les modules FT8 et WSPR. L'AppImage ne se met pas à jour toute seule.
+Elle est construite par `appimage/construire.sh` (Docker) ; licences des composants : [appimage/LICENCES.md](appimage/LICENCES.md).
+
+### Depuis le code
+
 Sur Debian ou Ubuntu, avec Python 3.10 ou plus récent :
 
 ```bash
@@ -45,7 +71,7 @@ module : **?** pour sa fiche, **↗** pour l'ouvrir dans sa propre fenêtre, **�
 ## Ce que fait l'application
 
 - **Spectre et chute d'eau** : FFT de 1 024 à 16 384 points, zoom, échelle automatique, fréquence écoutée gardée au milieu.
-- **Modes** : AM, NFM, WFM, USB, LSB, CW. Bande passante mémorisée par mode, AGC, squelch, volume.
+- **Modes** : AM, NFM, WFM, USB, LSB, CW, DMR. Bande passante mémorisée par mode, AGC, squelch, volume.
 - **Centrer** (touche C) : accorde au milieu du signal le plus fort autour de la fréquence.
 - **Clé RTL-SDR** : modèle et tuner reconnus, gain automatique, manuel ou **Ajuster** (le plus fort sans saturation),
   échantillonnage direct, bias-T, convertisseur HF.
@@ -65,7 +91,7 @@ Fournis avec l'application :
 | Module | Ce qu'il fait |
 |---|---|
 | S-mètre | niveau du signal à l'aiguille et en LED, mesure de la modulation |
-| Mémoires | fréquences favorites, groupes, import et export CHIRP, scan des canaux |
+| Mémoires | fréquences favorites, groupes, import et export CHIRP, scan des canaux et des TG DMR |
 | Enregistreur audio | son écouté, en WAV |
 | Capteurs 433 MHz | sondes météo et capteurs, avec `rtl_433` |
 | Stéréo et RDS en FM | stéréo, nom de la station et texte RDS |
@@ -92,6 +118,7 @@ Fournis avec l'application :
 | Scanner de fréquences | cherche les signaux entre deux fréquences | |
 | Enregistreur IQ | enregistre toute la bande reçue et la rejoue | place sur le disque |
 | Pilotage rigctl | Gpredict, WSJT-X, fldigi règlent la fréquence | |
+| Voix DMR | voix des appels, choix du slot et du groupe, journal | vocodeur intégré (Linux x86-64) |
 | Vu-mètre égaliseur | son écouté, en colonnes de LED | |
 | Sortie MQTT | niveau, fréquence et décodages vers Home Assistant, Node-RED, Grafana | un serveur MQTT (Mosquitto…) |
 
@@ -176,7 +203,8 @@ sdrmod/                   application : moteur, traitement du signal, bus, modul
   ui/                     fenêtre, spectre, réglages, aide
 modules/                  modules fournis
 modules-a-telecharger/    modules du catalogue
-outils/                   entraînement du décodeur CW, DeepCW, captures de l'aide
+appimage/                 construction de l'AppImage
+outils/                   entraînement du décodeur CW, DeepCW, captures de l'aide, vocodeur DMR
 tests/                    essais
 web/                      SDR Web, la version navigateur
 ```
@@ -196,4 +224,5 @@ HOME=$(mktemp -d) QT_QPA_PLATFORM=offscreen ~/.venv/sdrmod/bin/python -m tests.t
 
 MIT, voir [LICENSE](LICENSE) : utilisation, modification et redistribution libres en gardant la mention de copyright.
 
-Exceptions : `web/rtlsdr.js`, portage de librtlsdr, est sous GPL-2.0 ou ultérieure. DeepCW (`outils/deepcw/`) est sous sa propre licence MIT.
+Exceptions : `web/rtlsdr.js`, portage de librtlsdr, est sous GPL-2.0 ou ultérieure ; le vocodeur mbelib-neo embarqué dans `voix_dmr.py`
+aussi ([ses sources](https://rtl-sdr.fr/sources/vocodeur-dmr-2.6.13.tar.gz)). DeepCW (`outils/deepcw/`) est sous sa propre licence MIT.

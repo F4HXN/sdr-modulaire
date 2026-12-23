@@ -35,6 +35,20 @@ class NFM(Demodulateur):
         return (self.passe_bas_audio.traiter(audio) * 0.5).astype(np.float32)
 
 
+class DMR(NFM):
+    """Canal DMR de 12,5 kHz : niveau mesuré, haut-parleurs muets (pas de souffle de la FM).
+    La voix est décodée et jouée par le module « Voix DMR », activé avec ce mode."""
+
+    nom = "DMR"
+    ordre = 25
+    largeur_defaut = largeur_min = largeur_max = 12_500.0
+
+    def traiter(self, x: np.ndarray) -> np.ndarray:
+        self._mesurer(self.filtre.traiter(x))
+        self.modulation = None                   # signal numérique : pas de modulation à mesurer
+        return np.zeros(len(x), np.float32)
+
+
 class WFM(Demodulateur):
     """FM large bande mono (radiodiffusion), désaccentuation 50 µs (Europe)."""
 

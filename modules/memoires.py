@@ -1,12 +1,15 @@
 """Mémoires : gestion des fréquences favorites.
 
 Tableau trié par nom, « Relais 2 » avant « Relais 10 » (CH : numéro de la mémoire), recherche, groupes,
-ajout / modification / suppression, double-clic pour rappeler. Sauvegarde automatique dans
-memoires.json à chaque changement. Scan, comme dans SDR Web (il remplace l'ancien Scanner de mémoires) :
-une case devant chaque mémoire (cochée par défaut) ; « Scan canaux » parcourt les mémoires cochées
-(0,35 s chacune, arrêt quand le niveau dépasse le bruit mesuré de la marge, reprise 3 s après la fin du
-signal), seulement celles affichées (groupe choisi et recherche). Export (nom daté) et import en CSV
-compatible CHIRP, ou en JSON : mêmes fichiers que SDR Web.
+ajout / modification / suppression, double-clic pour rappeler. Mode « DMR » : slot et TG en plus ;
+le rappel règle le récepteur en NFM et active le module Voix DMR sur ce slot et ce TG. Sauvegarde automatique dans
+memoires.json à chaque changement. Scans, comme dans SDR Web (ils remplacent l'ancien Scanner de mémoires) :
+une case devant chaque mémoire (cochée par défaut) ; « Scan canaux » parcourt les mémoires cochées autres que
+DMR (0,35 s chacune, arrêt quand le niveau dépasse le bruit mesuré de la marge, reprise 3 s après la fin du
+signal) ; « Scan TG » parcourt les fréquences des mémoires DMR cochées (2 s chacune) en écoutant à la fois tous
+leurs TG avec le module Voix DMR, et reste sur un appel entendu puis 3 s encore. Les deux scans ne parcourent
+que les mémoires affichées (groupe choisi et recherche). Export (nom daté) et import en CSV compatible CHIRP, avec le slot et le TG
+des mémoires DMR en deux colonnes de plus, ou en JSON : mêmes fichiers que SDR Web.
 """
 
 from __future__ import annotations
@@ -38,23 +41,35 @@ MEMOIRES_DEFAUT = [
 MODES_DEFAUT = ["AM", "NFM", "WFM", "USB", "LSB", "CW"]
 TOUS = "Tous les groupes"
 SANS = "Sans groupe"
+DMR = "DMR"                     # mode des mémoires DMR : reçues en NFM, voix par le module Voix DMR
+MODULE_DMR = "Voix DMR"
+SLOTS = ["Tous", "Slot 1", "Slot 2"]
 STABILISATION = 0.15            # s ignorées après chaque changement de fréquence (scan canaux)
 DUREE_CANAL = 0.35              # s passées sur chaque canal (scan canaux)
 HYSTERESIS = 3.0                # dB sous le seuil avant de considérer que le signal est parti
-REPRISE = 3.0                   # s de silence avant de reprendre le scan
-SCAN_COULEUR = QColor(0, 229, 255, 60)      # mémoire scannée
-ENTENDUE_COULEUR = QColor(57, 255, 159, 90)  # mémoire où un signal est entendu
+REPRISE = 3.0                   # s de silence (ou après un appel DMR) avant de reprendre le scan
+DUREE_TG = 2.0                  # s passées sur chaque fréquence (scan TG)
+DEFILEMENT_TG = 1.0             # s d'affichage de chaque canal scanné à côté de la fréquence (scan TG)
+SCAN_COULEUR = QColor(0, 229, 255, 60)      # mémoires de la fréquence scannée
+ENTENDUE_COULEUR = QColor(57, 255, 159, 90)  # mémoire dont l'appel est entendu
 CHOISIE_COULEUR = QColor(0, 229, 255, 60)    # mémoire écoutée (hors scan), en gras
 NOUVELLE_COULEUR = QColor(255, 210, 63, 75)  # mémoire ajoutée depuis l'ouverture du module (comme SDR Web)
 
 
+def texte_dmr(m: dict) -> str:
+    """« TS2 · TG 91 » (vide si la mémoire n'est pas en DMR)."""
+    if m.get("mode") != DMR:
+        return ""
+    return " · ".join(p for p in (f"TS{m['slot']}" if m.get("slot") else "",
+                                  f"TG {m['tg']}" if m.get("tg") else "TG tous") if p)
+
 # CSV de CHIRP : colonnes de son format, modes CHIRP ↔ modes du récepteur.
 COLONNES_CHIRP = ["Location", "Name", "Frequency", "Duplex", "Offset", "Tone", "rToneFreq", "cToneFreq",
                   "DtcsCode", "DtcsPolarity", "RxDtcsCode", "CrossMode", "Mode", "TStep", "Skip", "Power",
-                  "Comment", "URCALL", "RPT1CALL", "RPT2CALL", "DVCODE"]
-VERS_CHIRP = {"NFM": "FM", "WFM": "WFM", "AM": "AM", "USB": "USB", "LSB": "LSB", "CW": "CW"}
+                  "Comment", "URCALL", "RPT1CALL", "RPT2CALL", "DVCODE", "Slot", "TG"]   # Slot, TG : DMR (CHIRP les ignore)
+VERS_CHIRP = {"NFM": "FM", "WFM": "WFM", "AM": "AM", "USB": "USB", "LSB": "LSB", "CW": "CW", "DMR": "DMR"}
 DEPUIS_CHIRP = {"FM": "NFM", "NFM": "NFM", "WFM": "WFM", "AM": "AM", "NAM": "AM", "USB": "USB",
-                "LSB": "LSB", "CW": "CW", "CWR": "CW"}
+                "LSB": "LSB", "CW": "CW", "CWR": "CW", "DMR": "DMR"}
 
 
 def ordre_memoire(m: dict) -> tuple:
@@ -80,6 +95,13 @@ def lire_frequence(texte) -> int | None:
     return round(v * 1e6) if v < 100_000 else round(v)
 
 
+def canal_dmr_proche(f: int) -> int:
+    """DMR : canaux sur une grille de 6,25 kHz. Une fréquence prise au VFO à quelques centaines de Hz près
+    (439,1499 MHz) est ramenée sur le canal (439,1500), sinon le Scan TG la verrait comme une autre fréquence."""
+    c = round(f / 6250) * 6250
+    return c if abs(f - c) <= 1000 else f
+
+
 def normaliser(m: dict, modes: list[str]) -> dict | None:
     """Mémoire venue d'un fichier → forme interne, ou None si inutilisable."""
     f = m.get("frequence", m.get("f"))
@@ -91,6 +113,10 @@ def normaliser(m: dict, modes: list[str]) -> dict | None:
     mode = str(m.get("mode", "NFM")).upper()
     r = {"nom": str(m.get("nom", "") or "—").strip(), "frequence": f,
          "mode": mode if mode in modes else "NFM", "groupe": str(m.get("groupe", "") or "").strip()}
+    if r["mode"] == DMR:
+        r["slot"] = entier(m.get("slot"), (1, 2))
+        r["tg"] = entier(m.get("tg"))
+        r["frequence"] = canal_dmr_proche(r["frequence"])
     if m.get("scan") is False:          # case du scan décochée (cochée par défaut)
         r["scan"] = False
     return r
@@ -99,6 +125,13 @@ def normaliser(m: dict, modes: list[str]) -> dict | None:
 def sans_scan(m: dict) -> dict:
     """La mémoire sans sa case de scan : pour comparer deux mémoires."""
     return {k: v for k, v in m.items() if k != "scan"}
+
+
+def entier(v, permis=None) -> int:
+    """Slot ou TG : nombre (ou « Slot 2 », « TG 91 ») → entier, 0 = tous."""
+    chiffres = "".join(c for c in str(v or "") if c.isdigit())
+    n = int(chiffres) if chiffres else 0
+    return n if permis is None or n in permis else 0
 
 
 def vers_csv_chirp(memoires: list[dict]) -> str:
@@ -112,6 +145,8 @@ def vers_csv_chirp(memoires: list[dict]) -> str:
                      DtcsPolarity="NN", RxDtcsCode="023", CrossMode="Tone->Tone",
                      Mode=VERS_CHIRP.get(m["mode"], "FM"), TStep="5.00", Power="50W",   # CHIRP refuse une puissance vide
                      Comment=m.get("groupe", ""))
+        if m["mode"] == DMR:
+            ligne.update(Slot=m.get("slot", 0), TG=m.get("tg", 0))
         w.writerow([ligne[c] for c in COLONNES_CHIRP])
     return sortie.getvalue()
 
@@ -129,7 +164,8 @@ def depuis_csv(texte: str, modes: list[str]) -> list[dict]:
         mode = l.get("mode", "").upper()
         m = normaliser({"nom": l.get("name") or l.get("nom") or "", "frequence": f,
                         "mode": DEPUIS_CHIRP.get(mode, mode or "NFM"),
-                        "groupe": l.get("comment") or l.get("groupe") or ""}, modes)
+                        "groupe": l.get("comment") or l.get("groupe") or "",
+                        "slot": l.get("slot", ""), "tg": l.get("tg", "")}, modes)
         if m:
             trouves.append(m)
     return trouves
@@ -156,6 +192,12 @@ class DialogueMemoire(QDialog):
         self.groupe.addItems([""] + groupes)
         self.groupe.setCurrentText(m.get("groupe", ""))
         self.groupe.lineEdit().setPlaceholderText("aucun (ex. Relais, Aviation…)")
+        self.slot = QComboBox()
+        self.slot.addItems(SLOTS)
+        self.slot.setCurrentIndex(int(m.get("slot", 0) or 0))
+        self.tg = QLineEdit(str(m.get("tg") or ""))
+        self.tg.setPlaceholderText("tous (ex. 91)")
+        self.tg.setToolTip("Groupe DMR écouté ; vide = tous")
 
         def actuelle():
             self.freq.setText(f"{f_actuelle() / 1e6:.6f}".rstrip("0").rstrip("."))
@@ -164,7 +206,16 @@ class DialogueMemoire(QDialog):
         form.addRow("Nom", self.nom)
         form.addRow("Fréquence (MHz)", ligne)
         form.addRow("Mode", self.mode)
+        form.addRow("Slot DMR", self.slot)
+        form.addRow("TG DMR", self.tg)
         form.addRow("Groupe", self.groupe)
+
+        def dmr(mode):
+            for champ in (self.slot, self.tg):
+                champ.setEnabled(mode == DMR)
+                form.labelForField(champ).setEnabled(mode == DMR)
+        self.mode.currentTextChanged.connect(dmr)
+        dmr(self.mode.currentText())
         self.erreur = QLabel()
         self.erreur.setStyleSheet("color: #ff5252")
         form.addRow(self.erreur)
@@ -179,11 +230,19 @@ class DialogueMemoire(QDialog):
         if lire_frequence(self.freq.text()) is None:
             self.erreur.setText("Fréquence illisible : en MHz, par exemple 145.500")
             return
+        if self.mode.currentText() == DMR and self.tg.text().strip() and not self.tg.text().strip().isdigit():
+            self.erreur.setText("TG : un numéro (ex. 91), ou vide pour tous")
+            return
         self.accept()
 
     def resultat(self) -> dict:
         r = {"nom": self.nom.text().strip() or "—", "frequence": lire_frequence(self.freq.text()),
              "mode": self.mode.currentText(), "groupe": self.groupe.currentText().strip()}
+        if r["mode"] == DMR:
+            r["slot"] = self.slot.currentIndex()
+            r["tg"] = entier(self.tg.text())
+            if r["frequence"]:
+                r["frequence"] = canal_dmr_proche(r["frequence"])
         return r
 
 
@@ -312,7 +371,8 @@ class Memoires(Module):
 
     def modes(self) -> list[str]:
         modes = getattr(self.ctx, "modes", None)
-        return list(modes()) if modes else list(MODES_DEFAUT)
+        liste = list(modes()) if modes else list(MODES_DEFAUT)
+        return liste if DMR in liste else liste + [DMR]
 
     # ------------------------------------------------------------ interface
     def creer_widget(self) -> QWidget:
@@ -383,11 +443,17 @@ class Memoires(Module):
 
         scans = QHBoxLayout()
         self.b_scan_c = QPushButton("Scan canaux")
-        self.b_scan_c.setToolTip("Parcourir les mémoires cochées : arrêt sur un signal au-dessus "
+        self.b_scan_c.setToolTip("Parcourir les mémoires cochées autres que DMR : arrêt sur un signal au-dessus "
                                  "du bruit (marge), reprise 3 s après")
         self.b_scan_c.setCheckable(True)
         self.b_scan_c.clicked.connect(lambda: self.basculer_scan("canaux"))
+        self.b_scan_tg = QPushButton("Scan TG")
+        self.b_scan_tg.setToolTip("Écouter à tour de rôle les mémoires DMR cochées (tous leurs TG à la fois sur "
+                                  "une même fréquence)")
+        self.b_scan_tg.setCheckable(True)
+        self.b_scan_tg.clicked.connect(lambda: self.basculer_scan("tg"))
         scans.addWidget(self.b_scan_c)
+        scans.addWidget(self.b_scan_tg)
         lay.addLayout(scans)
         self.l_marge = QWidget()
         lm = QHBoxLayout(self.l_marge)
@@ -515,19 +581,21 @@ class Memoires(Module):
         self.visibles = [
             i for i, m in enumerate(self.memoires)
             if (groupe == TOUS or m["groupe"] == groupe or (groupe == SANS and not m["groupe"]))
-            and (not cherche or cherche in f"{m['nom']} {m['frequence'] / 1e6:.6f} {m['groupe']} {m['mode']}".lower())]
+            and (not cherche or cherche in f"{m['nom']} {m['frequence'] / 1e6:.6f} {m['groupe']} {m['mode']} "
+                                            f"{texte_dmr(m)}".lower())]
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.visibles))
         for r, i in enumerate(self.visibles):
             m = self.memoires[i]
-            mode = m["mode"]
+            mode = f"DMR {m['tg']}" if m["mode"] == DMR and m.get("tg") else m["mode"]
             for c, v in enumerate([f"{i + 1:0{largeur}d}", f"{m['frequence'] / 1e6:.4f}", mode, m["nom"], m["groupe"]]):
                 item = QTableWidgetItem(v)
                 item.setToolTip(f"{m['nom']} · {m['frequence'] / 1e6:.6f} MHz {m['mode']}"
+                                + (f" · {texte_dmr(m)}" if m["mode"] == DMR else "")
                                 + (f" · {m['groupe']}" if m["groupe"] else ""))
                 if c in (0, 1):
                     item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                if c == 0:                       # case : comprise dans le Scan canaux
+                if c == 0:                       # case : comprise dans le Scan TG (DMR) ou le Scan canaux
                     item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                     item.setCheckState(Qt.Unchecked if m.get("scan") is False else Qt.Checked)
                 self.table.setItem(r, c, item)
@@ -550,8 +618,23 @@ class Memoires(Module):
         self.afficher_choisie(m)
 
     def rappeler(self, m: dict) -> None:
-        self.ctx.regler_mode(m["mode"])
+        if m["mode"] != DMR:
+            self.ctx.regler_mode(m["mode"])
+            self.ctx.regler_frequence(m["frequence"])
+            return
+        modes = getattr(self.ctx, "modes", None)
+        # mode DMR du récepteur s'il existe (il active Voix DMR), sinon NFM
+        self.ctx.regler_mode(DMR if modes and DMR in modes() else "NFM")
         self.ctx.regler_frequence(m["frequence"])
+        activer = getattr(self.ctx, "activer_module", None)
+        voix = activer(MODULE_DMR) if activer else None
+        if voix is None:
+            self.etat.setText(f"Module « {MODULE_DMR} » absent : Modules → Ajouter des modules… pour "
+                              "entendre la voix (reçu en NFM en attendant).")
+            return
+        if hasattr(voix, "regler_canal"):
+            voix.regler_canal(m.get("slot", 0), m.get("tg", 0))
+        self.etat.setText(f"{m['nom']} : DMR {texte_dmr(m)}, voix par le module « {MODULE_DMR} »")
 
     def _dialogue(self, titre, m):
         d = DialogueMemoire(self.widget, titre, m, self.modes(), self.groupes(), self.ctx.frequence, self.ctx.mode)
@@ -561,6 +644,9 @@ class Memoires(Module):
         groupe = self.c_groupe.currentText()
         m = {"nom": "", "frequence": round(self.ctx.frequence()), "mode": self.ctx.mode(),
              "groupe": "" if groupe in (TOUS, SANS) else groupe}
+        voix = self.ctx.module(MODULE_DMR) if hasattr(self.ctx, "module") else None
+        if voix is not None:                        # écoute DMR en cours : mémoire DMR, slot et TG repris
+            m.update(mode=DMR, slot=voix.dmr.slot_sel, tg=voix.dmr.tg_sel)
         m = self._dialogue("Nouvelle mémoire", m)
         if m:
             self.memoires.append(m)
@@ -660,7 +746,7 @@ class Memoires(Module):
 
         Comme SDR Web : chaque mémoire du fichier remplace au plus UNE mémoire de la liste de même fréquence
         et même mode, de préférence identique, sinon du même nom, sinon une qui n'est pas dans le fichier.
-        Plusieurs mémoires sur la même fréquence (noms différents…) sont donc toutes gardées."""
+        Plusieurs mémoires sur la même fréquence (relais DMR avec plusieurs TG…) sont donc toutes gardées."""
         modes = self.modes()
         liste = []
         if texte.lstrip().startswith("["):
@@ -717,7 +803,8 @@ class Memoires(Module):
         groupe = self.c_groupe.currentText() or TOUS
         cherche = self.recherche.text().strip().lower().replace(",", ".")
         return ((groupe == TOUS or m["groupe"] == groupe or (groupe == SANS and not m["groupe"]))
-                and (not cherche or cherche in f"{m['nom']} {m['frequence'] / 1e6:.6f} {m['groupe']} {m['mode']}".lower()))
+                and (not cherche or cherche in f"{m['nom']} {m['frequence'] / 1e6:.6f} {m['groupe']} {m['mode']} "
+                                               f"{texte_dmr(m)}".lower()))
 
     def afficher_choisie(self, m: dict | None) -> None:
         """« CH 05/12 · nom » à côté de la fréquence ; None l'efface."""
@@ -729,7 +816,8 @@ class Memoires(Module):
         if afficher:
             i = next((i for i, x in enumerate(self.memoires) if x is m), -1)
             n = len(self.memoires)
-            afficher(f"CH {i + 1:0{len(str(n))}d}/{n} · {m['nom']}" if i >= 0 else None)
+            dmr = f"{texte_dmr(m)} · " if m and m["mode"] == DMR else ""
+            afficher(f"CH {i + 1:0{len(str(n))}d}/{n} · {dmr}{m['nom']}" if i >= 0 else None)
 
     def _sur_vfo(self, f, *_):
         """Thread DSP : la fréquence quitte le canal affiché → on l'efface (dans le fil de Qt)."""
@@ -782,7 +870,7 @@ class Memoires(Module):
         if self.v_marge.text() != t:
             self.v_marge.setText(t)
 
-    def basculer_scan(self, type_: str = "canaux") -> None:
+    def basculer_scan(self, type_: str = "tg") -> None:
         deja = self.scan["type"] if self.scan else None
         if self.scan:
             self.arreter_scan()
@@ -791,27 +879,50 @@ class Memoires(Module):
         groupe = self.c_groupe.currentText() if hasattr(self, "c_groupe") else TOUS
         dans = f" dans le groupe « {groupe} »" if groupe != TOUS else ""
         if type_ == "canaux":
-            cochees = [m for m in self.memoires if m.get("scan") is not False and self.affichee(m)]
+            cochees = [m for m in self.memoires if m["mode"] != DMR and m.get("scan") is not False and self.affichee(m)]
             if not cochees:
-                self.l_scan.setText(f"Scan canaux : aucune mémoire cochée{dans}.")
+                self.l_scan.setText(f"Scan canaux : aucune mémoire (hors DMR) cochée{dans}.")
                 self._maj_scan()
                 return
             self.scan = {"type": "canaux", "cochees": cochees, "i": -1, "m": None, "f": None, "etat": "mesure",
                          "t_accord": 0.0, "t_silence": None, "tours": 1, "plancher": {}, "mesures": deque(maxlen=20),
                          "entendue": None, "db": None, "bruit": None}
             self.suivant_canal()
+        else:
+            cochees = [m for m in self.memoires if m["mode"] == DMR and m.get("scan") is not False and self.affichee(m)]
+            if not cochees:
+                self.l_scan.setText(f"Scan TG : aucune mémoire DMR cochée{dans}.")
+                self._maj_scan()
+                return
+            frequences = list(dict.fromkeys(m["frequence"] for m in cochees))
+            self.scan = {"type": "tg", "cochees": cochees, "frequences": frequences, "i": -1, "f": None,
+                         "f_reglee": None, "jusque": 0.0, "tenue": 0.0, "prolonge": False, "entendue": None}
+            modes = getattr(self.ctx, "modes", None)
+            self.ctx.regler_mode(DMR if modes and DMR in modes() else "NFM")
+            activer = getattr(self.ctx, "activer_module", None)
+            self.scan["voix"] = activer(MODULE_DMR) if activer else None
+            if self.scan["voix"] is None:
+                self.scan = None
+                self.l_scan.setText(f"Scan TG : module « {MODULE_DMR} » absent (Modules → Ajouter des modules…).")
+                self._maj_scan()
+                return
+            self.suivant_tg()
         self.minuterie_scan.start()
         self._maj_scan()
 
     def arreter_scan(self) -> None:
         if not self.scan:
             return
+        if self.scan["type"] == "tg":
+            voix = self.ctx.module(MODULE_DMR) if hasattr(self.ctx, "module") else None
+            if voix is not None and hasattr(voix, "regler_scan"):
+                voix.regler_scan(None)
         self.scan = None
         if hasattr(self, "minuterie_scan"):
             self.minuterie_scan.stop()
         self._maj_scan()
 
-    # Scan canaux : mémoires cochées ; arrêt si le niveau dépasse le bruit de la marge.
+    # Scan canaux : mémoires cochées autres que DMR ; arrêt si le niveau dépasse le bruit de la marge.
     def suivant_canal(self) -> None:
         s = self.scan
         s["i"] = (s["i"] + 1) % len(s["cochees"])
@@ -865,28 +976,97 @@ class Memoires(Module):
                     self.suivant_canal()
         self._maj_scan()
 
+    # Scan TG : fréquences des mémoires DMR cochées, 2 s chacune ; tous les TG d'une fréquence écoutés à la fois.
+    def suivant_tg(self) -> None:
+        s = self.scan
+        s["i"] = (s["i"] + 1) % len(s["frequences"])
+        s["f"] = s["frequences"][s["i"]]
+        s["jusque"] = time.monotonic() + DUREE_TG
+        s["prolonge"] = False
+        s["defile"], s["t_defile"] = 0, time.monotonic()
+        self.ctx.regler_frequence(s["f"])
+        s["f_reglee"] = round(self.ctx.frequence())     # la clé peut borner la fréquence : c'est elle qu'on surveille
+        ici = [m for m in s["cochees"] if m["frequence"] == s["f"]]
+        self.afficher_choisie(ici[0])
+        if hasattr(s["voix"], "regler_scan"):
+            s["voix"].regler_scan([(m.get("slot", 0), m.get("tg", 0)) for m in ici])
+
+    def entendue_tg(self):
+        """Appel entendu (Voix DMR ne joue que les TG cochés) : la mémoire qui lui correspond, sinon None."""
+        s = self.scan
+        appel = s["voix"].appel_entendu() if hasattr(s["voix"], "appel_entendu") else None
+        if appel is None:
+            return None
+        slot, tg = appel
+        ici = [m for m in s["cochees"] if m["frequence"] == s["f"]]
+        return (next((m for m in ici if (not m.get("slot") or m["slot"] == slot) and m.get("tg") and m["tg"] == tg), None)
+                or next((m for m in ici if not m.get("slot") or m["slot"] == slot), None) or (ici[0] if ici else None))
+
+    def _pas_tg(self) -> None:
+        s = self.scan
+        if abs(round(self.ctx.frequence()) - s["f_reglee"]) > 1 or self.ctx.mode() not in (DMR, "NFM"):
+            self.arreter_scan()
+            self.l_scan.setText("Scan TG arrêté : fréquence ou mode changé.")
+            return
+        if hasattr(self.ctx, "module") and self.ctx.module(MODULE_DMR) is None:
+            self.arreter_scan()
+            return
+        maintenant = time.monotonic()
+        m = self.entendue_tg()
+        if m is not None:
+            s["tenue"] = maintenant + REPRISE
+            if m is not s["entendue"]:
+                s["entendue"] = m
+                self.afficher_choisie(m)
+        elif s["entendue"] is not None and maintenant > s["tenue"]:
+            s["entendue"] = None
+        # En attente d'un appel : les canaux scannés de la fréquence défilent à côté de la fréquence.
+        if s["entendue"] is None and maintenant - s["t_defile"] >= DEFILEMENT_TG:
+            ici = [x for x in s["cochees"] if x["frequence"] == s["f"]]
+            s["defile"] = (s["defile"] + 1) % len(ici)
+            s["t_defile"] = maintenant
+            self.afficher_choisie(ici[s["defile"]])
+        # Signal DMR sans appel encore lu : 1 s de plus pour lire le groupe.
+        signal = s["voix"].signal_present() if hasattr(s["voix"], "signal_present") else False
+        if not s["prolonge"] and signal and m is None and maintenant > s["jusque"] - 0.3:
+            s["jusque"] += 1.0
+            s["prolonge"] = True
+        if len(s["frequences"]) > 1 and maintenant > max(s["jusque"], s["tenue"]):
+            self.suivant_tg()
+        self._maj_scan()
+
     def _pas_scan(self) -> None:
         if not self.scan:
             self.minuterie_scan.stop()
             return
-        self._pas_canaux()
+        if self.scan["type"] == "canaux":
+            self._pas_canaux()
+        else:
+            self._pas_tg()
 
     def _maj_scan(self) -> None:
         """Boutons utiles aux mémoires affichées, texte du scan, lignes surlignées (comme SDR Web)."""
-        if not hasattr(self, "b_scan_c"):
+        if not hasattr(self, "b_scan_tg"):
             return
         s = self.scan
         vues = [self.memoires[i] for i in self.visibles]
         type_ = s["type"] if s else None
-        voir_c = bool(vues) or type_ == "canaux"
+        voir_c = any(m["mode"] != DMR for m in vues) or type_ == "canaux"
+        self.b_scan_tg.setVisible(any(m["mode"] == DMR for m in vues) or type_ == "tg")
         self.b_scan_c.setVisible(voir_c)
         self.l_marge.setVisible(voir_c)             # isVisible() serait faux tant que le module n'est pas affiché
+        self.b_scan_tg.setText("Arrêter le scan" if type_ == "tg" else "Scan TG")
+        self.b_scan_tg.setChecked(type_ == "tg")
         self.b_scan_c.setText("Arrêter le scan" if type_ == "canaux" else "Scan canaux")
         self.b_scan_c.setChecked(type_ == "canaux")
         groupe = self.c_groupe.currentText()
         prefixe = f"[{groupe}] " if groupe != TOUS else ""
         if s is None:
             t = None
+        elif type_ == "tg":
+            e = s["entendue"]
+            t = (f"{prefixe}Scan TG : {len(s['cochees'])} canal(aux) sur {len(s['frequences'])} fréquence(s) · "
+                 f"{s['f'] / 1e6:.4f} MHz" + (f" · écoute : {texte_dmr(e)} · {e['nom']}" if e else " · en attente d'un appel"))
         else:
             m = s["m"]
             t = f"{prefixe}Scan canaux : {len(s['cochees'])} mémoire(s) · {m['frequence'] / 1e6:.4f} MHz {m['mode']} · {m['nom']}"
@@ -898,12 +1078,13 @@ class Memoires(Module):
                 t += f" · tour {s['tours']}"
         if t is not None and self.l_scan.text() != t:
             self.l_scan.setText(t)
-        # La liste suit le scan : mémoire scannée en cyan, signal entendu en vert.
+        # La liste suit le scan : mémoires de la fréquence écoutée en cyan, appel entendu en vert.
         premiere = None
         bloque = self.table.blockSignals(True)     # couleurs et gras : pas un changement de case à cocher
         for r, i in enumerate(self.visibles):
             m = self.memoires[i]
-            ici = s is not None and m is s["m"]
+            ici = s is not None and (m["frequence"] == s["f"] and m["mode"] == DMR and m.get("scan") is not False
+                                     if type_ == "tg" else m is s["m"])
             entendue = s is not None and s.get("entendue") is m
             affichee = m is self.choisie                  # celle affichée à côté de la fréquence : en gras
             choisie = s is None and affichee

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Python, Qt, pilote RTL-SDR et bibliothèques viennent de l'AppImage.
+D=$(dirname "$(readlink -f "$0")")
+unset QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH
+exec "$D/usr/python/bin/python3.14" -I -B "$D/usr/lib/sdr-modulaire/lanceur.py" "$@"

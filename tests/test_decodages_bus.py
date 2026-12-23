@@ -95,6 +95,9 @@ def main():
             m.trafic.avions["39ABCD"] = {"icao": "39ABCD", "messages": 3, "trace": [], "vu": time.time(), "altitude": 30000}
         m._t_publie = -10.0
     essai("ADS-B (avions)", adsb, {"icao": "39ABCD", "altitude": 30000, "frequence": 1_090_000_000})
+    essai("Voix DMR", lambda m, M: m.dmr.log.append({"n": 1, "t": time.time() - 2, "freq": 439_500_000, "slot": 1, "cc": 1,
+          "type": "Groupe", "dst": 208, "src": 2080001, "alias": "", "dur": 2.04, "crypt": False}),
+          {"slot": 1, "destination": 208, "duree": 2.0, "chiffre": False}, 5)
 
     def rds(m, M):
         m.erreur = ""
