@@ -119,3 +119,34 @@ s'affiche à côté de la fréquence.
 - **Identification des stations (EiBi)** : station, langue et zone cible d'après la fréquence et l'heure UTC. La base est
   gardée sur le disque et rafraîchie tous les 10 jours. Aussi dans SDR Web (`web/eibi.js`).
 - **Vu-mètre égaliseur** : 8 à 32 bandes en colonnes de LED, crête maintenue, échelle automatique. Aussi dans SDR Web.
+- **Sortie MQTT** : envoie vers un serveur MQTT (Mosquitto…) le niveau, la fréquence et les décodages des modules actifs,
+  en JSON horodaté (UTC). Rien ne part avant « Connecter » ; ensuite la connexion reprend seule, y compris au démarrage
+  suivant. Émission seulement : aucun ordre n'est accepté. Client MQTT 3.1.1 dans le module (qualité de service 0, TLS,
+  utilisateur et mot de passe), sans dépendance. Serveur coupé : les 1000 derniers messages attendent la reconnexion.
+  Réglages, mot de passe compris, dans `~/.config/sdr-modulaire/donnees/sortie_mqtt/reglages.json`, lisible par
+  l'utilisateur seul. Pas dans SDR Web.
+
+  | Sujet | Contenu |
+  |---|---|
+  | `sdr/etat` | `en ligne` ou `hors ligne` (retenu, testament MQTT) |
+  | `sdr/recepteur` | `frequence` (Hz), `mode` (retenu) |
+  | `sdr/niveau` | `niveau_dbfs`, `maximum_dbfs`, toutes les 10 s au départ |
+  | `sdr/decodage/<module>` | `aprs`, `ais`, `adsb`, `acars`, `pocsag`, `ft`, `wspr`, `cw`, `rtty`, `tonalites`, `sstv`, `capteurs433`, `rds` |
+
+  CW et RTTY : une ligne par message (4 s de silence, ou 200 caractères). ADS-B : l'état de chaque avion toutes les 10 s.
+  SSTV : le mode et la taille, sans l'image. Pas de message pour le fax météo.
+  Les décodeurs publient sur le bus, sujet `decodage` : un nouveau module qui le fait est envoyé sans rien changer.
+  Essais : `tests/test_sortie_mqtt.py` (vrai Mosquitto, par Docker), `tests/test_decodages_bus.py` (12 décodeurs), `tests/test_decodeur_wspr.py`.
+
+  Vers InfluxDB puis Grafana, avec Telegraf (exemple pas encore essayé) :
+
+  ```toml
+  [[inputs.mqtt_consumer]]
+    servers = ["tcp://localhost:1883"]
+    topics = ["sdr/niveau", "sdr/decodage/#"]
+    data_format = "json"
+    json_time_key = "horodatage"
+    json_time_format = "2006-01-02T15:04:05.000Z07:00"
+    tag_keys = ["module", "mode"]
+    json_string_fields = ["message", "resume", "trame", "texte", "source", "indicatif"]
+  ```

@@ -301,6 +301,8 @@ class DecodeurWSPR(Module):
                     d["km"] = distance_km(self.locator, d["locator"])
                 if stations:
                     self._journal(stations)
+                for d in stations:
+                    self.ctx.bus.publier("decodage", self.nom, dict(d))
                 try:
                     self.resultats.put_nowait((reglage, stations, bilan))
                 except Full:

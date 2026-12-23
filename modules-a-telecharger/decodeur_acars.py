@@ -641,6 +641,8 @@ class DecodeurACARSModule(Module):
         if m["immat"]:
             self.avions[m["immat"]] = time.monotonic()
         texte = f"{time.strftime('%H:%M:%S')}  {texte_message(m)}"
+        self.ctx.bus.publier("decodage", self.nom, dict(
+            m, mode="AM", mode_acars=m.get("mode"), resume=texte_message(m)))
         self.tout.append(texte)
         del self.tout[:-2000]
         if self.journal:

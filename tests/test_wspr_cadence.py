@@ -22,7 +22,7 @@ def recevoir(module_wspr, son, arrivees):
     """Joue les blocs à leurs heures d'arrivée (s depuis le début du cycle, None : bloc perdu) → indicatifs, bilan."""
     with TemporaryDirectory(prefix="test-wspr-") as dossier:
         ctx = SimpleNamespace(frequence=lambda: T.ACCORD, mode=lambda: "USB", dossier_donnees=lambda nom: Path(dossier),
-                              bus=SimpleNamespace(abonner=lambda *a: None, desabonner=lambda *a: None))
+                              bus=SimpleNamespace(abonner=lambda *a: None, desabonner=lambda *a: None, publier=lambda *a: None))
         m = module_wspr.DecodeurWSPR(ctx)
         m.demarrer()
         utc0 = (int(time.time()) // 120 - 3) * 120

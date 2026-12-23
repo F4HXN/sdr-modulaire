@@ -819,6 +819,7 @@ class ADSB(Module):
         if maintenant - self.dernier_iq > 1:
             self.etat = "attente"
         avions = self.trier()
+        self._publier(avions)
         self.statut.setText({
             "attente": "En attente des échantillons du récepteur.",
             "taux": "Il faut 2,4 MS/s : cliquez sur « Accorder sur 1090 MHz ».",
@@ -833,6 +834,16 @@ class ADSB(Module):
         if self.fenetre and self.fenetre.isVisible():
             sur_carte = sum(1 for a in avions if "lat" in a)
             self.fenetre.actualiser(avions, f"{len(avions)} avion(s) · {sur_carte} sur la carte · {self.debit:.1f} msg/s")
+
+    def _publier(self, avions):
+        """Un message par avion entendu, toutes les 10 s au plus (bus « decodage » : Sortie MQTT…)."""
+        if time.monotonic() - getattr(self, "_t_publie", -10.0) < 10:
+            return
+        depuis, self._t_publie = time.time() - 10, time.monotonic()
+        for a in avions:
+            if a["vu"] >= depuis:
+                self.ctx.bus.publier("decodage", self.nom, {"frequence": FREQUENCE, **{
+                    c: a[c] for c in ("icao", "indicatif", "altitude", "vitesse", "cap", "vz", "lat", "lon") if c in a}})
 
     def arreter(self):
         self._fin.set()

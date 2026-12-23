@@ -190,6 +190,7 @@ class Capteurs433(Module):
                 self.liste.item(0).setText(f"{heure.split(' ×')[0]} ×{n} · {reste}")
                 continue
             self.derniere = (texte, maintenant, 1)
+            self.ctx.bus.publier("decodage", self.nom, {**trame, "frequence": 433_920_000})
             entree = QListWidgetItem(f"{time.strftime('%H:%M:%S')} · {texte}")
             self.liste.insertItem(0, entree)
             if self.liste.count() > 100:

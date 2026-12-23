@@ -260,6 +260,7 @@ class StereoRdsFM(Module):
         self.etat = None
         self.erreur = ""
         self.erreur_audio = ""
+        self.publie = ("", "")
         self.abonner("vfo", self._sur_vfo)
         self.abonner("iq", self._sur_iq)
         self.traitement = Thread(target=self._recevoir, daemon=True)
@@ -384,6 +385,10 @@ class StereoRdsFM(Module):
         else:
             reception = "RDS reçu" if monotonic() - rds < 5 else "En attente du RDS"
             self.statut.setText(f"{'● Stéréo' if stereo else '○ Mono'} · {reception}")
+        if (nom, message) != self.publie and (nom or message):
+            self.publie = (nom, message)
+            self.ctx.bus.publier("decodage", self.nom, {
+                "pi": f"{pi:04X}" if pi is not None else None, "station": nom, "texte": message})
         self.station.setText(nom or (f"PI {pi:04X}" if pi is not None else ""))
         self.message.setText(message)
         self.station.setVisible(bool(self.station.text()))

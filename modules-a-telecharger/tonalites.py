@@ -434,6 +434,7 @@ class TonalitesModule(Module):
     def _clore_sequence(self) -> None:
         if self.sequence:
             self._ecrire(f"{self.heure_sequence}  DTMF {self.sequence}")
+            self.ctx.bus.publier("decodage", self.nom, {"type": "dtmf", "sequence": self.sequence})
         self.sequence = ""
         self.ligne_dtmf = None
 
@@ -445,6 +446,9 @@ class TonalitesModule(Module):
             self.ligne_ctcss = self._ajouter(f"{h}  {texte_ctcss(ev)}  …", journal=False)
         elif t == "ctcss_fin":
             texte = f"{getattr(self, 'heure_ctcss', h)}  {texte_ctcss(ev)}  {secondes(ev['duree'])}"
+            self.ctx.bus.publier("decodage", self.nom, {
+                "type": "ctcss", "tonalite_hz": ev["norme"], "mesure_hz": round(ev["f"], 2),
+                "deviation_hz": round(ev["deviation"]), "duree": round(ev["duree"], 1)})
             self._changer(self.ligne_ctcss, texte)
             self._ecrire(texte)
             self.ligne_ctcss = None
@@ -462,6 +466,7 @@ class TonalitesModule(Module):
             self.ligne_1750 = self._ajouter(f"{h}  tonalité 1750 Hz (ouverture de relais)  …", journal=False)
         elif t == "1750_fin":
             texte = f"{getattr(self, 'heure_1750', h)}  tonalité 1750 Hz (ouverture de relais)  {secondes(ev['duree'])}"
+            self.ctx.bus.publier("decodage", self.nom, {"type": "1750", "duree": ev["duree"]})
             self._changer(getattr(self, "ligne_1750", None), texte)
             self._ecrire(texte)
         elif t == "accord":

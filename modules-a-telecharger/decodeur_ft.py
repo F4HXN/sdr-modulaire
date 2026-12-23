@@ -303,6 +303,11 @@ class DecodeurFT(Module):
                 self.bilan = (reglage, bilan)
                 if lignes:
                     self.zone.appendPlainText("\n".join(lignes))
+                for ligne in lignes:
+                    utc, snr, dt, hz, _, message = ligne.split(None, 5)
+                    self.ctx.bus.publier("decodage", self.nom, {
+                        "type": reglage[0], "utc": utc, "snr_db": int(snr), "dt_s": float(dt), "audio_hz": int(hz),
+                        "message": message})
         if not self.executable:
             statut = "jt9 introuvable. Installez WSJT-X."
         elif not self.executables[self.reglage[0]]:

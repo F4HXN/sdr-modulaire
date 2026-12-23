@@ -75,6 +75,11 @@ AIDE_MODULES = {
     "Pilotage rigctl (Gpredict)": ("Laisse un autre logiciel régler la fréquence (satellites avec Gpredict).", [
         "Dans Gpredict : hôte <b>localhost</b>, port <b>4532</b>, type « RX only ».", "Clique sur <b>Engage</b> dans Gpredict.",
         "<b>Suspendre le pilotage</b> te rend la main."], ""),
+    "Sortie MQTT": ("Envoie le niveau, la fréquence et les décodages vers un serveur MQTT (Home Assistant, Node-RED, Grafana).", [
+        "Écris l'adresse du <b>serveur</b>, et l'utilisateur et le mot de passe s'il en demande.",
+        "Clique sur <b>Connecter</b> : la connexion reprend seule aux prochains démarrages.",
+        "Active les décodeurs voulus : chaque message part sous <b>sdr/decodage/…</b>."],
+        "Il faut un serveur MQTT sur le réseau, par exemple Mosquitto. Le module n'accepte aucun ordre."),
     "Vu-mètre égaliseur": ("Montre le son en colonnes de LED, comme une chaîne hi-fi.", [
         "Choisis le nombre de <b>bandes</b>.", "<b>Reflet</b> ajoute ou enlève le reflet au sol."], ""),
 }

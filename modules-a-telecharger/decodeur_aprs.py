@@ -807,6 +807,10 @@ class DecodeurAPRS(Module):
                 break
             self.nombre += 1
             nouvelle_position = self.placer(texte)
+            p = position_aprs(texte) or {}
+            self.ctx.bus.publier("decodage", self.nom, {
+                "frequence": int(self.frequence), "mode": "NFM", "trame": texte, "source": texte.partition(">")[0],
+                **{c: p[c] for c in ("id", "lat", "lon", "symbole", "commentaire") if c in p}})
             if nouvelle_position and self.carte is not None and self.carte.isVisible():
                 self.carte.actualiser()
             ligne = f"{time.strftime('%H:%M:%S')}  {texte}"

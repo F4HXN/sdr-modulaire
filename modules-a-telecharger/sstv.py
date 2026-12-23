@@ -1077,6 +1077,7 @@ class SSTV(Module):
             self.version_vue = version
             self.vue.montrer(None if img is None else self._qimage(img))
         for m, image in terminees:
+            self.ctx.bus.publier("decodage", self.nom, {"type": m.name, "largeur": image.shape[1], "lignes": image.shape[0]})
             if self.auto.isChecked():
                 self.enregistrer(image, m)
             else:

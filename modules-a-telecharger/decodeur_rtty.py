@@ -819,6 +819,7 @@ class DecodeurRTTYModule(Module):
         d = self.decodeur
         morceau = d.lire_texte()
         if morceau:
+            self.ctx.bus.publier("decodage", self.nom, {"morceau": morceau})
             self.zone.moveCursor(QTextCursor.MoveOperation.End)
             self.zone.insertPlainText(morceau)
             self.zone.moveCursor(QTextCursor.MoveOperation.End)

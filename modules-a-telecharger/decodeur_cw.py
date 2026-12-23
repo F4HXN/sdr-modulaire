@@ -499,6 +499,7 @@ class DecodeurCW(Module):
                 morceau = morceau.lstrip(" ")
             morceau = morceau.replace("  ", " ")
             self.zone.insertPlainText(morceau)
+            self.ctx.bus.publier("decodage", self.nom, {"morceau": morceau})
             self.zone.moveCursor(QTextCursor.End)
             if self.journal:
                 self.journal.write(morceau)

@@ -85,9 +85,10 @@ def main() -> int:
     son = (son / np.max(np.abs(son)) * 0.3).astype(np.float32)
 
     with TemporaryDirectory(prefix="test-wspr-") as dossier:
+        publies = []                                         # sujet « decodage » du bus (Sortie MQTT)
         ctx = SimpleNamespace(frequence=lambda: ACCORD, mode=lambda: "USB",
                               dossier_donnees=lambda nom: Path(dossier),
-                              bus=SimpleNamespace(abonner=lambda *a: None, desabonner=lambda *a: None))
+                              bus=SimpleNamespace(abonner=lambda *a: None, desabonner=lambda *a: None, publier=lambda *a: publies.append(a)))
         module = M.DecodeurWSPR(ctx)
         module.demarrer()
         try:
@@ -112,6 +113,8 @@ def main() -> int:
                 verifier(abs(forte["frequence"] - (ACCORD + 1_520)) <= 2, f"fréquence juste ({forte['frequence']} Hz)")
                 verifier(abs(forte["snr"] + 12) <= 3, f"S/B mesuré {forte['snr']} dB pour -12")
                 verifier(forte["heure"] == time.strftime("%H:%M", time.gmtime(utc0)), "heure du cycle")
+            verifier([(s, nom, d["indicatif"]) for s, nom, d in publies] ==
+                     [("decodage", module.nom, s["indicatif"]) for s in stations], "stations publiées sur le bus")
             faible = next((s for s in stations if s["indicatif"] == "PJ4/K1ABC"), None)
             verifier(faible is not None, "balise faible (-24 dB, indicatif composé) décodée")
             journal = list(Path(dossier).glob("wspr-*.csv"))

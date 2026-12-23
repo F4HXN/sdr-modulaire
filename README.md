@@ -53,6 +53,8 @@ module : **?** pour sa fiche, **↗** pour l'ouvrir dans sa propre fenêtre, **�
   des Réglages), puis gardée pour les démarrages suivants.
 - **Autres sources** (menu Source → Gérer les sources…) : clé d'un autre PC (`rtl_tcp`), son du PC, son d'un autre PC
   (PipeWire-Pulse), fichier audio. Avec une source de son, les décodeurs qui lisent l'audio marchent aussi.
+- **Domotique et tableaux de bord** : le module Sortie MQTT envoie le niveau, la fréquence et les décodages
+  (voir [Sortie MQTT](#sortie-mqtt)).
 - Réglages, modules et disposition retrouvés au lancement suivant.
 
 ## Modules
@@ -88,6 +90,7 @@ Fournis avec l'application :
 | Enregistreur IQ | enregistre toute la bande reçue et la rejoue | place sur le disque |
 | Pilotage rigctl | Gpredict, WSJT-X, fldigi règlent la fréquence | |
 | Vu-mètre égaliseur | son écouté, en colonnes de LED | |
+| Sortie MQTT | niveau, fréquence et décodages vers Home Assistant, Node-RED, Grafana | un serveur MQTT (Mosquitto…) |
 
 Les ondes courtes demandent une clé qui les reçoit (RTL-SDR Blog V4, échantillonnage direct) ou un convertisseur.
 Le fonctionnement détaillé de chaque module est dans [docs/DETAILS.md](docs/DETAILS.md).
@@ -95,6 +98,20 @@ Le fonctionnement détaillé de chaque module est dans [docs/DETAILS.md](docs/DE
 Le catalogue des modules est **signé** (Ed25519) : l'application vérifie la signature, l'adresse (`https://rtl-sdr.fr/`
 seulement) et l'empreinte SHA-256 de chaque fichier avant de l'installer. **Installer depuis un fichier…** reste possible,
 sous ta responsabilité.
+
+## Sortie MQTT
+
+Ajoute le module **Sortie MQTT**, écris l'adresse du serveur (Mosquitto…), puis **Connecter**. Messages en JSON :
+
+| Sujet | Contenu |
+|---|---|
+| `sdr/etat` | `en ligne` ou `hors ligne` |
+| `sdr/recepteur` | fréquence et mode |
+| `sdr/niveau` | niveau moyen et maximal, toutes les 10 s (réglable) |
+| `sdr/decodage/<module>` | un message par décodage : `aprs`, `ais`, `adsb`, `ft`, `wspr`, `cw`, `capteurs433`… |
+
+Le module envoie seulement, il n'accepte aucun ordre. Rien ne part avant le premier **Connecter**. Liste des champs et
+exemple Telegraf pour InfluxDB et Grafana (pas encore essayé) : [docs/DETAILS.md](docs/DETAILS.md).
 
 ## Écrire un module
 
@@ -132,7 +149,7 @@ web/                      SDR Web, la version navigateur
 ```
 
 La source est lue dans un fil, traitée dans un autre, et publiée sur un bus (`iq`, `audio`, `niveau`, `vfo`) auquel les
-modules s'abonnent.
+modules s'abonnent. Les décodeurs y publient leurs messages (`decodage`).
 
 ## Essais
 

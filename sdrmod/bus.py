@@ -6,6 +6,10 @@ Sujets publiés par le moteur (depuis le thread DSP) :
     "niveau" (dbfs: float)                         — puissance dans le canal
     "vfo"    (frequence: float, mode: str)         — à chaque changement (thread GUI)
 
+Sujet publié par les modules décodeurs :
+    "decodage" (nom: str, donnees: dict)           — un message décodé (nom du module, ses champs) ;
+               {"morceau": texte} pour un texte au fil de l'eau (CW, RTTY). Lu par le module Sortie MQTT.
+
 Les rappels doivent être rapides : ils s'exécutent dans le thread qui publie.
 Un rappel qui lève une exception est désabonné et signalé, il ne fait pas tomber
 le récepteur.

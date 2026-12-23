@@ -956,6 +956,10 @@ class DecodeurAIS(Module):
             self.mettre_a_jour(m)
             nouveau = True
             ligne = f"{time.strftime('%H:%M:%S')}  {texte_message(m, canal)}"
+            n = self.navires[m["mmsi"]]
+            self.ctx.bus.publier("decodage", self.nom, {
+                "canal": canal, "type": m.get("type"), "resume": texte_message(m, canal),
+                **{c: v for c, v in n.items() if c not in ("trace", "vu", "nb")}})
             self.liste.insertItem(0, ligne)
             if self.liste.count() > 500:
                 self.liste.takeItem(500)

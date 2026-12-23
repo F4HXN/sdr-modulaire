@@ -535,6 +535,7 @@ class DecodeurPOCSAGModule(Module):
     def _message(self, m: dict) -> None:
         self.rics[m["ric"]] = time.monotonic()
         texte = f"{time.strftime('%H:%M:%S')}  {texte_message(m)}"
+        self.ctx.bus.publier("decodage", self.nom, dict(m, resume=texte_message(m)))
         self.tout.append(texte)
         del self.tout[:-2000]
         if self.journal:
