@@ -8,7 +8,7 @@ Sujets publiés par le moteur (depuis le thread DSP) :
 
 Sujet publié par les modules décodeurs :
     "decodage" (nom: str, donnees: dict)           — un message décodé (nom du module, ses champs) ;
-               {"morceau": texte} pour un texte au fil de l'eau (CW, RTTY, PSK). Lu par le module Sortie MQTT.
+               {"morceau": texte} pour un texte au fil de l'eau (CW, RTTY, PSK, Olivia). Lu par le module Sortie MQTT.
 
 Les rappels doivent être rapides : ils s'exécutent dans le thread qui publie.
 Un rappel qui lève une exception est désabonné et signalé, il ne fait pas tomber

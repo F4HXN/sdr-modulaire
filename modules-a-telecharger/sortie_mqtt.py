@@ -39,12 +39,12 @@ REGLAGES = {"hote": "localhost", "port": 1883, "tls": False, "utilisateur": "", 
             "prefixe": "sdr", "periode": 10, "niveau": True, "decodages": True, "connecter": False}
 SUJETS = {"Décodeur APRS": "aprs", "Décodeur AIS (navires)": "ais", "ADS-B (avions)": "adsb", "Décodeur ACARS": "acars",
           "Décodeur POCSAG": "pocsag", "Décodeur FT8 / FT4 / FT2": "ft", "Décodeur WSPR": "wspr", "Décodeur CW": "cw",
-          "Décodeur RTTY": "rtty", "Décodeur PSK": "psk", "Tonalités CTCSS et DTMF": "tonalites", "Décodeur SSTV": "sstv",
+          "Décodeur RTTY": "rtty", "Décodeur PSK": "psk", "Décodeur Olivia": "olivia", "Tonalités CTCSS et DTMF": "tonalites", "Décodeur SSTV": "sstv",
           "Capteurs 433 MHz": "capteurs433", "Stéréo et RDS en FM": "rds"}
 REFUS = {1: "version du protocole refusée", 2: "identifiant refusé", 3: "service indisponible",
          4: "utilisateur ou mot de passe incorrect", 5: "accès refusé, vérifie l'utilisateur et le mot de passe"}
 VIVACITE = 30                 # s : le serveur nous déclare « hors ligne » après 1,5 fois ce silence
-ATTENTE_TEXTE = 4.0           # s sans caractère : fin d'une ligne de CW, de RTTY ou de PSK
+ATTENTE_TEXTE = 4.0           # s sans caractère : fin d'une ligne de CW, de RTTY, de PSK ou d'Olivia
 
 
 # ======================================================================= client MQTT 3.1.1

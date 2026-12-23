@@ -52,6 +52,12 @@ AIDE_MODULES = {
         "Pour en suivre une autre, clique sur sa <b>ligne</b> ou sur le <b>spectre</b>.",
         "<b>Accord auto</b> cherche une autre émission quand la tienne s'arrête."],
         "Ondes courtes : clé ou convertisseur qui les reçoit. Le 20 m (14,070 MHz) est le plus actif en journée."),
+    "Décodeur Olivia": ("Textes des radioamateurs, lisibles même quand on n'entend presque rien.", [
+        "Choisis une fréquence dans <b>Prérégler une fréquence…</b> : le récepteur se règle seul en USB, dans le mode habituel.",
+        "Le <b>mode</b> (8/250…) doit être le même que celui de l'émetteur : si rien ne sort sur un signal, essaie les autres.",
+        "Patiente : le texte arrive par paquets, 2 à 5 lettres toutes les 1 à 2 secondes.",
+        "Pour suivre une autre émission, clique sur sa <b>ligne</b> ou sur le <b>spectre</b>."],
+        "Ondes courtes : clé ou convertisseur qui les reçoit. Olivia est peu utilisé : il faut parfois attendre."),
     "Décodeur POCSAG": ("Messages des bipeurs (radiomessagerie).", [
         "Accorde-toi sur la fréquence du réseau.", "La vitesse est reconnue toute seule."], ""),
     "Décodeur SSTV": ("Reçoit des images envoyées par radio.", [
