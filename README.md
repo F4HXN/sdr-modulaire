@@ -53,6 +53,7 @@ module : **?** pour sa fiche, **↗** pour l'ouvrir dans sa propre fenêtre, **�
   des Réglages), puis gardée pour les démarrages suivants.
 - **Autres sources** (menu Source → Gérer les sources…) : clé d'un autre PC (`rtl_tcp`), son du PC, son d'un autre PC
   (PipeWire-Pulse), fichier audio. Avec une source de son, les décodeurs qui lisent l'audio marchent aussi.
+  Pour un IC-7300, voir [Écouter un IC-7300](#écouter-un-ic-7300--installer-dabord-le-serveur).
 - **Domotique et tableaux de bord** : le module Sortie MQTT envoie le niveau, la fréquence et les décodages
   (voir [Sortie MQTT](#sortie-mqtt)).
 - Réglages, modules et disposition retrouvés au lancement suivant.
@@ -98,6 +99,36 @@ Le fonctionnement détaillé de chaque module est dans [docs/DETAILS.md](docs/DE
 Le catalogue des modules est **signé** (Ed25519) : l'application vérifie la signature, l'adresse (`https://rtl-sdr.fr/`
 seulement) et l'empreinte SHA-256 de chaque fichier avant de l'installer. **Installer depuis un fichier…** reste possible,
 sous ta responsabilité.
+
+## Écouter un IC-7300 : installer d'abord le serveur
+
+SDR Modulaire ne se branche pas directement sur la radio. Il lit son son par le serveur d'**IC-7300 Scope**, à installer
+d'abord.
+
+1. Sur le PC relié à l'IC-7300 par USB (Linux), télécharge [IC-7300 Scope](https://github.com/F4HXN/ic7300-scope) et
+   installe son serveur :
+
+   ```bash
+   sudo apt install git python3-serial python3-pyqt5 pulseaudio-utils
+   sudo usermod -aG dialout $USER       # puis fermer et rouvrir la session
+   git clone https://github.com/F4HXN/ic7300-scope.git ~/git/ic7300-scope
+   cd ~/git/ic7300-scope && ./install-serveur.sh
+   ```
+
+   Garde le dossier `~/git/ic7300-scope` : le serveur y reste installé. Il démarre ensuite à chaque ouverture de session.
+2. Dans SDR Modulaire : **Source → Gérer les sources… → Ajouter…**, type **Son réseau (PipeWire-Pulse)**. Adresse : l'IP de
+   ce PC (`127.0.0.1` si c'est le même). Entrée son :
+
+   ```
+   alsa_input.usb-Burr-Brown_from_TI_USB_Audio_CODEC-00.iec958-stereo
+   ```
+
+3. **Tester la connexion**, **Enregistrer**, puis **Utiliser cette source** et **Démarrer**.
+
+Les décodeurs qui lisent l'audio (CW, FT8, SSTV, WSPR…) reçoivent alors le son de la radio. C'est de la réception seule : la
+fréquence et le mode se règlent sur la radio ou dans IC-7300 Scope.
+
+Le son est partagé sans mot de passe (port 4713) : à garder sur un réseau de confiance, jamais ouvert sur Internet.
 
 ## Sortie MQTT
 
