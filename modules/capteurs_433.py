@@ -6,7 +6,7 @@ Deux façons d'écouter, choisies seules :
 - le récepteur est accordé sur 433,92 MHz : rtl_433 reçoit ses échantillons IQ
   sur son entrée standard ;
 - sinon (récepteur arrêté, sur une autre fréquence ou sur une autre source,
-  un autre récepteur par exemple) : rtl_433 écoute lui-même la clé RTL-SDR, exactement
+  une radio par exemple) : rtl_433 écoute lui-même la clé RTL-SDR, exactement
   comme en ligne de commande, si elle est libre.
 """
 
@@ -117,7 +117,7 @@ class Capteurs433(Module):
         if self.mode != "iq" or bande != self.bande:
             self._couper_decodeur()
             self.mode, self.bande, self.erreur = "iq", bande, ""
-            self.decodeur.start(self.executable, [
+            self._lancer([
                 "-c", os.devnull, "-r", "cf32:-", "-s", str(taux),
                 "-f", str(centre), "-C", "si", "-F", "json",
             ])
@@ -149,7 +149,22 @@ class Capteurs433(Module):
         self.mode, self.bande, self.erreur = "direct", None, ""
         self.journal.clear()
         self.statut.setText("Ouverture de la clé RTL-SDR par rtl_433…")
-        self.decodeur.start(self.executable, ["-c", os.devnull, "-f", str(FREQUENCE), "-F", "json"])
+        self._lancer(["-c", os.devnull, "-f", str(FREQUENCE), "-F", "json"])
+
+    def _lancer(self, arguments):
+        """setpriv (util-linux) : si l'application disparaît d'un coup, rtl_433 s'arrête aussi et rend la clé."""
+        setpriv = shutil.which("setpriv")
+        if setpriv:
+            self.decodeur.start(setpriv, ["--pdeathsig", "KILL", self.executable, *arguments])
+        else:
+            self.decodeur.start(self.executable, arguments)
+
+    def liberer_cle(self):
+        """Appelé par l'application juste avant d'ouvrir la clé : rtl_433 la rend s'il l'écoutait."""
+        self.essai_direct = time.monotonic()        # pas de nouvelle écoute directe avant 10 s
+        if self.mode == "direct":
+            self._couper_decodeur()
+            self.mode = None
 
     # --- sorties de rtl_433 ------------------------------------------------
 

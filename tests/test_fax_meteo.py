@@ -169,6 +169,7 @@ def chaine_complete() -> list[str]:
     class Ctx:
         bus = Bus()
         def frequence(self): return reglages["f"]
+        def mode(self): return reglages["mode"]
         def taux(self): return 960_000
         def regler_mode(self, m): reglages["mode"] = m
         def regler_frequence(self, f): reglages["f"] = f

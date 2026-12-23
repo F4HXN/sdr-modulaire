@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFi
                                QHeaderView, QLabel, QMessageBox, QPushButton, QTableWidget,
                                QTableWidgetItem, QVBoxLayout)
 
-from ..modules import DOSSIERS_MODULES
+from ..modules import DOSSIERS_MODULES, FICHIERS_INTEGRES
 from ..signature import verifier_catalogue
 
 CATALOGUE = "https://rtl-sdr.fr/catalogue-modules.json"
@@ -185,9 +185,9 @@ class DialogueAjoutModules(QDialog):
             self.statut.setText(f"Catalogue indisponible ({erreur}). Vous pouvez installer un fichier "
                                 "téléchargé à la main avec « Installer depuis un fichier… ».")
             return
-        self.entrees = modules
+        self.entrees = [m for m in modules if m.get("fichier") not in FICHIERS_INTEGRES]   # devenus des fonctions de l'appli
         self._remplir()
-        self.statut.setText(f"{len(modules)} module(s) au catalogue (signature vérifiée).")
+        self.statut.setText(f"{len(self.entrees)} module(s) au catalogue (signature vérifiée).")
 
     def _remplir(self) -> None:
         for i in range(self.tableau.rowCount()):     # les anciens boutons sont supprimés

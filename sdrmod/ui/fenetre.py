@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import time
+from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QComboBox, QDockWidget, QFrame, QLabel, QMainWindow,
-                               QMessageBox, QAbstractScrollArea, QScrollArea, QSizePolicy, QSlider, QStyle, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import QByteArray, QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap,
+                           QShortcut)
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QDockWidget, QFrame, QLabel, QMainWindow,
+                               QMessageBox, QAbstractScrollArea, QPushButton, QHBoxLayout, QScrollArea, QSizePolicy, QSlider, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..audio import SortieAudio
 from ..bus import Bus
 from ..config import PAS_ACCORD, Reglages
 from ..demods import decouvrir
+from ..correction_ppm import CorrectionPPM
 from ..modules import Contexte, GestionnaireModules
 from ..moteur import Moteur
 from ..sources import SOURCES, TOUTES_SOURCES
-from ..sources.rtlsdr_source import libelle_cle, lister_cles
+from ..sources.rtlsdr_source import libelle_cle, lister_cles, programmes_sur_la_cle
 from .afficheur import AfficheurFrequence
 from .dialogue_modules import DialogueModules
 from .dialogue_sources import TYPES as TYPES_SOURCES, DialogueSources, perso_en_service, sources_perso
@@ -43,8 +48,99 @@ def extensible(widget: QWidget) -> bool:
 # Anciens noms de modules → nouveaux (réglages enregistrés avec l'ancien nom).
 ANCIENS_NOMS = {"Décodeur FT8 / FT4": "Décodeur FT8 / FT4 / FT2"}
 
+
+def icone_titre(genre: str) -> QIcon:
+    """Icônes de la barre de titre des modules, plus lisibles que celles de Qt (10 pixels, grises) :
+    « agrandir » (cadre et flèche ambre), « fermer » (croix rouge clair), « aide » (? bleu clair)."""
+    pix = QPixmap(80, 80)                       # 20 × 20, net jusqu'à 4 fois l'échelle ; dessin sur 16 × 16
+    pix.setDevicePixelRatio(4)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.scale(1.25, 1.25)
+    couleur = QColor({"agrandir": "#ffb300", "fermer": "#ff7b6b", "aide": "#7cc4ff"}[genre])
+    p.setPen(QPen(couleur, 1))
+    fond = QColor(couleur)
+    fond.setAlpha(45)
+    p.setBrush(fond)
+    p.drawRoundedRect(QRectF(0.5, 0.5, 15, 15), 3, 3)
+    p.setPen(QPen(couleur, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    if genre == "agrandir":
+        p.drawLine(QPointF(4.5, 11.5), QPointF(11.3, 4.7))
+        p.drawPolyline([QPointF(6.5, 4.3), QPointF(11.7, 4.3), QPointF(11.7, 9.5)])
+    elif genre == "aide":
+        police = QFont("DejaVu Sans")
+        police.setPixelSize(12)
+        police.setBold(True)
+        p.setFont(police)
+        p.drawText(QRectF(0, 0, 16, 16), Qt.AlignmentFlag.AlignCenter, "?")
+    else:
+        p.drawLine(QPointF(4.7, 4.7), QPointF(11.3, 11.3))
+        p.drawLine(QPointF(11.3, 4.7), QPointF(4.7, 11.3))
+    p.end()
+    return QIcon(pix)
+
+
+class BarreTitre(QWidget):
+    """Barre de titre d'un volet : nom, puis « agrandir » et « fermer » en 20 pixels et en couleur (Qt limite
+    les siens à 10). On déplace toujours le volet en la tirant : les clics hors boutons remontent au volet."""
+
+    def __init__(self, dock: QDockWidget, agrandir: str, fermer: str = "", aide=None) -> None:
+        super().__init__(dock)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 2, 4, 2)
+        lay.setSpacing(6)
+        lay.addWidget(QLabel(dock.windowTitle()), 1)
+        self.b_aide = None
+        if aide:
+            self.b_aide = self._bouton("aide", f"Aide de « {dock.windowTitle()} »", aide)
+            lay.addWidget(self.b_aide)
+        self.b_agrandir = self._bouton("agrandir", agrandir, lambda: dock.setFloating(not dock.isFloating()))
+        lay.addWidget(self.b_agrandir)
+        self.b_fermer = None
+        if fermer:
+            self.b_fermer = self._bouton("fermer", fermer, dock.close)
+            lay.addWidget(self.b_fermer)
+
+    def _bouton(self, genre: str, bulle: str, action) -> QToolButton:
+        b = QToolButton(self)
+        b.setIcon(icone_titre(genre))
+        b.setIconSize(QSize(20, 20))
+        b.setFixedSize(24, 24)
+        b.setAutoRaise(True)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        b.setToolTip(bulle)
+        b.setAccessibleName(genre.capitalize())
+        b.clicked.connect(action)
+        return b
+
+
+CADRE_COLONNE = """
+QFrame#cadre_module { background-color: #081020; border: 1px solid rgba(80, 163, 255, 77); border-radius: 12px; }
+"""
+# Toute fenêtre ouverte à part (module agrandi, carte, réglages détachés) : même look que le module SSTV
+# (cadre épais, dégradé bleu, listes et textes bleu nuit). Les listes déroulantes gardent leurs couleurs : leurs
+# vues (QListView) ne sont pas visées.
+COCHES = """
+QCheckBox::indicator { width: 12px; height: 12px; border: 1px solid #5f7fc0; border-radius: 3px; background: #050d1b; }
+QCheckBox::indicator:checked { background: #2c4fc0; border-color: #7f9cff; image: url("%s"); }
+QCheckBox::indicator:disabled { border-color: #2b3f5c; }
+""" % (Path(__file__).parent / "aide/coche.png").as_posix()
+
+
+def look_fenetre(cadre: str) -> str:
+    """Feuille de style d'une fenêtre à part ; cadre : sélecteur de l'élément qui porte le dégradé."""
+    return cadre + """ { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #12305c, stop:0.55 #0a1d3d, stop:1 #050f22);
+    border: 3px solid #2b3440; border-radius: 12px; }
+QLabel, QCheckBox, QRadioButton { background: transparent; color: #e6f2ff; }
+QListWidget, QTableWidget, QTableView, QTreeWidget, QTreeView, QPlainTextEdit, QTextEdit, QTextBrowser {
+    background: #050d1b; alternate-background-color: #0a1730; border: 1px solid #2b3f5c; border-radius: 6px; color: #e6f2ff; }
+""" + COCHES
+
+
 class DockModule(QDockWidget):
     ferme = Signal(str)
+    aide = Signal(str)                    # « ? » de la barre de titre
     taille_changee = Signal()             # le contenu demande une autre hauteur (ligne affichée ou masquée…)
 
     def __init__(self, nom: str, widget: QWidget, parent) -> None:
@@ -57,24 +153,24 @@ class DockModule(QDockWidget):
 
         cadre = QFrame()
         cadre.setObjectName("cadre_module")
-        cadre.setStyleSheet("""
-            QFrame#cadre_module {
-                background-color: #081020;
-                border: 1px solid rgba(80, 163, 255, 77);
-                border-radius: 12px;
-            }
-        """)
+        cadre.setStyleSheet(CADRE_COLONNE)
         contenu = QVBoxLayout(cadre)
         contenu.setContentsMargins(10, 10, 10, 10)
         contenu.addWidget(widget)
         contenu.addStretch(0)               # détaché : place en trop sous le module, commandes en haut
         self.lay_contenu = contenu
         self._plafonds: list = []           # listes plafonnées dans la colonne, libérées une fois détaché
+        self._sans_titre: QWidget | None = None
         # Dans la colonne, chaque module a une hauteur fixe, celle que demande son contenu (listes
         # comprises) : la place en trop passe sous le cadre, jamais en vide à l'intérieur. Détaché en
         # fenêtre, un module à liste (Mémoires, journaux) s'étire avec la fenêtre.
         self.cadre = cadre
         self.extensible = extensible(widget)
+        # image ou vu-mètre de taille fixe dans la colonne, mais qui remplit la fenêtre une fois détaché :
+        # le module le demande par widget.setProperty("agrandissable", True)
+        self.agrandissable = bool(widget.property("agrandissable"))
+        # plein écran : seulement si le module le demande (Mémoires), les autres se déformeraient
+        self.plein_ecran = bool(widget.property("plein_ecran"))
         support = QWidget()
         pile = QVBoxLayout(support)
         pile.setContentsMargins(0, 0, 0, 0)
@@ -82,6 +178,10 @@ class DockModule(QDockWidget):
         pile.addStretch(1)
         self.pile = pile
         self.setWidget(support)
+        self.barre = BarreTitre(self, f"Agrandir : ouvrir « {nom} » dans sa propre fenêtre\n"
+                          "(fermer cette fenêtre le remet dans la colonne)",
+                                f"Fermer « {nom} »\n(menu Modules pour le rouvrir)", lambda: self.aide.emit(self.nom))
+        self.setTitleBarWidget(self.barre)
         self._politique_contenu = widget.sizePolicy().verticalPolicy()
         self._regler_etirement(False)
         self.topLevelChanged.connect(self._regler_etirement)
@@ -90,6 +190,13 @@ class DockModule(QDockWidget):
     def _regler_etirement(self, detache: bool) -> None:
         etire = detache                     # détaché : le cadre remplit la fenêtre
         self.cadre.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding if etire else QSizePolicy.Fixed)
+        # un module qui a déjà ses propres cadres « lcd » (SSTV) n'en reçoit pas un second autour
+        if not detache:
+            self.cadre.setStyleSheet(CADRE_COLONNE)
+        elif self.contenu.findChild(QFrame, "lcd"):
+            self.cadre.setStyleSheet(CADRE_COLONNE + COCHES)
+        else:
+            self.cadre.setStyleSheet(look_fenetre("QFrame#cadre_module"))
         self.pile.setStretch(0, 1 if etire else 0)
         self.pile.setStretch(1, 0 if etire else 1)
         # Détaché : une liste plafonnée dans la colonne (décodages FT8 sur 3 lignes…) grandit avec la
@@ -106,7 +213,7 @@ class DockModule(QDockWidget):
                 z.setMaximumHeight(haut)
                 z.setSizePolicy(z.sizePolicy().horizontalPolicy(), pol)
             self._plafonds = []
-        grandit = detache and (self.extensible or bool(self._plafonds))
+        grandit = detache and (self.extensible or self.agrandissable or bool(self._plafonds))
         self.contenu.setSizePolicy(self.contenu.sizePolicy().horizontalPolicy(),
                                    QSizePolicy.Expanding if grandit else self._politique_contenu)
         self.lay_contenu.setStretch(0, 1 if grandit else 0)
@@ -115,6 +222,9 @@ class DockModule(QDockWidget):
             QTimer.singleShot(0, self._en_fenetre)
         else:
             self.setWindowTitle(self.nom)
+            if self.titleBarWidget() is not self.barre:
+                self.setTitleBarWidget(self.barre)
+                self.barre.show()
 
     def _en_fenetre(self) -> None:
         """Module détaché : vraie fenêtre, avec la barre de titre du système. Le cadre que Qt dessine
@@ -122,16 +232,30 @@ class DockModule(QDockWidget):
         normale, si (barre de titre, bords). La fermer remet le module dans la colonne."""
         if not self.isFloating() or self.windowFlags() & Qt.WindowType_Mask == Qt.Window:
             return
+        # la fenêtre a la barre de titre du système : celle du dock est remplacée par un vide (à None, Qt en
+        # dessine une seconde sous Wayland, avec son icône de fenêtre)
+        if self._sans_titre is None:
+            self._sans_titre = QWidget(self)
+            self._sans_titre.setFixedHeight(0)
+        self.setTitleBarWidget(self._sans_titre)
+        self.barre.hide()
         # taille d'ouverture : celle du module (pas sa place dans la colonne), plus grande s'il a une liste
-        largeur = max(self.contenu.sizeHint().width() + 24, 560 if self._plafonds or self.extensible else 320)
+        largeur = max(self.contenu.sizeHint().width() + 24, 560 if self._plafonds or self.extensible or self.agrandissable else 320)
         hauteur = self.hauteur_optimale() + (300 if self._plafonds else 0)
-        if self.extensible:
+        if self.extensible or self.agrandissable:
             hauteur = max(hauteur, 560)
         self.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowTitleHint
-                            | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+                            | Qt.WindowMinimizeButtonHint | Qt.WindowCloseButtonHint
+                            | (Qt.WindowMaximizeButtonHint if self.plein_ecran else Qt.WindowType(0)))
         self.setWindowTitle(f"{self.nom} — SDR Modulaire")
         self.resize(largeur, hauteur)
         self.show()
+
+    def changeEvent(self, ev) -> None:
+        """Pas de plein écran pour un module qui ne le demande pas (il se déformerait), même par un double-clic sur le titre."""
+        super().changeEvent(ev)
+        if not self.plein_ecran and ev.type() == QEvent.WindowStateChange and self.isFloating() and self.isMaximized():
+            QTimer.singleShot(0, self.showNormal)
 
     def hauteur_optimale(self) -> int:
         """Hauteur du module dans la colonne : son contenu, plus la barre de titre du dock."""
@@ -153,6 +277,7 @@ class DockModule(QDockWidget):
 
 class FenetrePrincipale(QMainWindow):
     _erreur_module = Signal(object, str)
+    fermee = Signal()             # fenêtre fermée, clé rendue : l'application doit se terminer
     SANS_ACCORD = ("son_pc", "son_reseau", "fichier_audio")   # son déjà démodulé sans radio pilotée : pas de fréquence
 
     def __init__(self, source: str | None = None) -> None:
@@ -281,6 +406,7 @@ class FenetrePrincipale(QMainWindow):
 
         self.panneau = PanneauReglages(r)
         defil = QScrollArea()
+        self.defil_reglages = defil
         defil.setWidget(self.panneau)
         defil.setWidgetResizable(True)
         defil.setMinimumWidth(300)
@@ -288,7 +414,12 @@ class FenetrePrincipale(QMainWindow):
         dock.setObjectName("dock_reglages")
         dock.setWidget(defil)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        defil.setObjectName("defil_reglages")
+        self.panneau.setObjectName("panneau_reglages")
+        dock.topLevelChanged.connect(lambda detache: defil.setStyleSheet(
+            look_fenetre("QScrollArea#defil_reglages") + "QWidget#panneau_reglages { background: transparent; }" if detache else ""))
         self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+        dock.setTitleBarWidget(BarreTitre(dock, "Détacher les réglages, ou les remettre à leur place"))
 
         # Modules : leurs docks vivent dans une fenêtre intérieure placée dans une zone qui défile,
         # pour qu'une longue colonne de modules reste accessible (molette, barre de défilement).
@@ -306,7 +437,34 @@ class FenetrePrincipale(QMainWindow):
         self.defil_modules.setFrameShape(QFrame.NoFrame)
         self.dock_modules = QDockWidget("Modules", self)
         self.dock_modules.setObjectName("dock_modules")
-        self.dock_modules.setWidget(self.defil_modules)
+        # modules agrandis (dans leur propre fenêtre) : un bouton chacun en haut de la colonne, pour les
+        # retrouver et les remettre à leur place
+        self.barre_agrandis = QWidget()
+        lay = QVBoxLayout(self.barre_agrandis)
+        lay.setContentsMargins(6, 4, 6, 6)
+        lay.setSpacing(4)
+        self.b_agrandis: dict[str, QPushButton] = {}
+        self._en_grand: set[str] = set()      # modules qui ont ouvert leur propre grande fenêtre (ADS-B, CW, FT8…)
+        self._minuterie_grand = QTimer(self, interval=250, timeout=self._suivre_grandes_fenetres)
+        self._minuterie_grand.start()
+        self.barre_agrandis.hide()
+        colonne = QWidget()
+        lay = QVBoxLayout(colonne)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        # en haut de la colonne : barre rouge qui ouvre l'aide, puis barre bleue (même liste que le menu Modules)
+        self.b_aide = QPushButton("?  AIDE MODULES")
+        self.b_aide.setObjectName("barre_aide")
+        self.b_aide.setToolTip("Ajouter, agrandir, fermer un module ; molette ; mode d'emploi de chaque module (F1)")
+        self.b_aide.clicked.connect(lambda: self.ouvrir_aide())
+        lay.addWidget(self.b_aide)
+        self.b_ajouter = QPushButton("+  Ajouter un module")
+        self.b_ajouter.setObjectName("barre_ajouter")
+        self.b_ajouter.setToolTip("Cocher un module pour l'afficher ici, le décocher pour l'enlever")
+        lay.addWidget(self.b_ajouter)
+        lay.addWidget(self.barre_agrandis)
+        lay.addWidget(self.defil_modules, 1)
+        self.dock_modules.setWidget(colonne)
         self.dock_modules.setTitleBarWidget(QWidget())
         self.dock_modules.setFeatures(QDockWidget.NoDockWidgetFeatures)
         self.addDockWidget(Qt.RightDockWidgetArea, self.dock_modules)
@@ -314,6 +472,8 @@ class FenetrePrincipale(QMainWindow):
         self.dock_modules.installEventFilter(self)     # largeur réglée à la souris : retenue
         self._colonne_visible = False
         self.defil_modules.viewport().installEventFilter(self)   # hauteur visible changée : on réajuste
+
+        self.setContentsMargins(10, 0, 10, 0)    # petite marge verticale à gauche et à droite de la fenêtre
 
         # menus
         menu = self.menuBar().addMenu("&Fichier")
@@ -326,10 +486,13 @@ class FenetrePrincipale(QMainWindow):
 
         self.menu_modules = self.menuBar().addMenu("&Modules")
         self.menu_modules.aboutToShow.connect(self._remplir_menu_modules)
+        self.b_ajouter.setMenu(self.menu_modules)
 
         menu = self.menuBar().addMenu("&Aide")
+        menu.addAction("Fenêtres, molette et modules…", QKeySequence(Qt.Key.Key_F1), self.ouvrir_aide)
         menu.addAction("À propos", self._a_propos)
 
+        self.fenetre_aide = None
         self._avertissement = ""
         self.lbl_source = QLabel()
         self.statusBar().addPermanentWidget(self.lbl_source)
@@ -356,7 +519,8 @@ class FenetrePrincipale(QMainWindow):
 
         p.taux_change.connect(self._changer_taux)
         p.gain_change.connect(self._changer_gain)
-        p.ppm_change.connect(lambda v: self._source("ppm", "regler_ppm", v))
+        p.ppm_change.connect(self._changer_ppm)
+        p.mesure_ppm_basculee.connect(self._basculer_mesure_ppm)
         p.direct_change.connect(lambda v: self._source("echantillonnage_direct", "regler_echantillonnage_direct", v))
         p.convertisseur_change.connect(self._changer_convertisseur)
         p.bias_t_change.connect(lambda v: self._source("bias_t", "regler_bias_t", v))
@@ -562,6 +726,16 @@ class FenetrePrincipale(QMainWindow):
         setattr(self.reglages, cle, valeur)
         self.moteur.commande_source(methode, valeur)
 
+    def _changer_ppm(self, ppm: int) -> None:
+        """Correction de la clé : appliquée, et enregistrée aussitôt (pas seulement à la fermeture), pour
+        être retrouvée au prochain démarrage même si l'application s'arrête d'un coup."""
+        self._source("ppm", "regler_ppm", ppm)
+        try:
+            self.reglages.sauver()
+        except OSError:
+            log.exception("Sauvegarde de la correction ppm")
+        self.statusBar().showMessage(f"Correction de la clé : {ppm:+d} ppm, gardée pour les prochains démarrages", 5_000)
+
     def _changer_gain(self, g) -> None:
         self.reglages.gain = g
         self.moteur.commande_source("regler_gain", g)
@@ -721,15 +895,25 @@ class FenetrePrincipale(QMainWindow):
                 log.exception("Lecture des infos matériel")
                 self.infos_materiel = {"modele": src.nom, "remarque": str(exc)}
 
+        if r.source == "rtlsdr":            # un module peut écouter la clé lui-même (Capteurs 433 MHz)
+            for module in list(self.modules.actifs.values()):
+                if hasattr(module, "liberer_cle"):
+                    try:
+                        module.liberer_cle()
+                    except Exception:
+                        log.exception("Libération de la clé par « %s »", module.nom)
         try:
             m.demarrer(source, r.mode, r.largeurs.get(r.mode, 0), initialiser)
         except Exception as exc:
             log.exception("Démarrage")
             self.b_marche.setChecked(False)
+            occupants = " ; ".join(programmes_sur_la_cle()) if r.source == "rtlsdr" else ""
             QMessageBox.warning(
                 self, "Démarrage impossible",
                 f"Impossible d'ouvrir la source « {source.nom} » :\n\n{exc}\n\n"
-                + ("Vérifiez l'entrée son choisie dans le menu Source." if r.source == "son_pc" else
+                + (f"La clé est déjà utilisée par : {occupants}.\nFermez ce programme, puis cliquez à "
+                   "nouveau sur Démarrer." if occupants else
+                   "Vérifiez l'entrée son choisie dans le menu Source." if r.source == "son_pc" else
                    "Vérifiez que l'autre PC est allumé et y lance « rtl_tcp -a 0.0.0.0 » (port 1234 ouvert)."
                    if r.source == "rtl_tcp" else
                    "Vérifiez que l'autre PC est allumé et que son serveur son (PipeWire-Pulse, TCP 4713) "
@@ -872,7 +1056,9 @@ class FenetrePrincipale(QMainWindow):
         if widget is not None:
             dock = DockModule(nom, widget, self.zone_modules)
             dock.ferme.connect(self.desactiver_module)
+            dock.aide.connect(self.ouvrir_aide)
             dock.taille_changee.connect(self._ajuster_docks_plus_tard)
+            dock.topLevelChanged.connect(lambda _: self._ajuster_docks_plus_tard())
             self.zone_modules.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.docks[nom] = dock
             self.dock_modules.show()
@@ -895,11 +1081,65 @@ class FenetrePrincipale(QMainWindow):
             self._ajustement_prevu = True
             QTimer.singleShot(0, self._ajuster_docks)
 
+    def _grandes_fenetres(self, nom: str) -> list[QWidget]:
+        """Fenêtres ouvertes par le module lui-même (carte ADS-B, « Agrandir » du CW, du FT8, de la SSTV…)."""
+        module = self.modules.actifs.get(nom)
+        fenetres = []
+        for v in list(vars(module).values()) if module is not None else ():
+            try:
+                if isinstance(v, QWidget) and v.isWindow() and v.isVisible():
+                    fenetres.append(v)
+            except RuntimeError:              # fenêtre déjà détruite par Qt
+                continue
+        return fenetres
+
+    def _suivre_grandes_fenetres(self) -> None:
+        """Un module ouvert en grand quitte la colonne, et y revient quand sa fenêtre est fermée."""
+        grands = {n for n, d in self.docks.items() if not d.isFloating() and self._grandes_fenetres(n)}
+        if grands == self._en_grand:
+            return
+        for nom in grands:
+            for w in self._grandes_fenetres(nom):
+                if w.objectName() != "fenetre_module":
+                    w.setObjectName("fenetre_module")
+                    w.setAttribute(Qt.WA_StyledBackground)
+                    w.setStyleSheet(w.styleSheet() + look_fenetre("QWidget#fenetre_module"))
+        for nom in grands ^ self._en_grand:
+            if nom in self.docks:
+                self.docks[nom].setVisible(nom not in grands)
+        self._en_grand = grands
+        self._ajuster_docks_plus_tard()
+
+    def _remettre_module(self, nom: str) -> None:
+        """Bouton « ↩ nom » : ferme la grande fenêtre du module, qui reprend sa place dans la colonne."""
+        for w in self._grandes_fenetres(nom):
+            w.close()
+        self._suivre_grandes_fenetres()
+        if nom in self.docks and self.docks[nom].isFloating():
+            self.docks[nom].setFloating(False)
+
+    def _maj_agrandis(self) -> None:
+        """Boutons « ↩ nom » des modules agrandis, en haut de la colonne de droite."""
+        noms = [n for n, d in self.docks.items() if d.isFloating() or n in self._en_grand]
+        for nom in [n for n in self.b_agrandis if n not in noms]:
+            bouton = self.b_agrandis.pop(nom)
+            bouton.hide()
+            bouton.deleteLater()
+        for nom in noms:
+            if nom not in self.b_agrandis:
+                bouton = QPushButton(f"↩  {nom} (agrandi)")
+                bouton.setToolTip(f"« {nom} » est ouvert dans sa propre fenêtre.\nCliquer pour le remettre ici.")
+                bouton.clicked.connect(lambda _=False, n=nom: self._remettre_module(n))
+                self.barre_agrandis.layout().addWidget(bouton)
+                self.b_agrandis[nom] = bouton
+        self.barre_agrandis.setVisible(bool(noms))
+
     def _ajuster_docks(self) -> None:
         """Colonne des modules à droite : largeur fixe réglée à la souris (pas celle des modules),
         hauteur fixe de chacun selon ce qu'il demande. Place en plus :
         sous le dernier cadre. Place insuffisante : chaque module garde sa hauteur et la colonne défile."""
         self._ajustement_prevu = False
+        self._maj_agrandis()
         zone = self.zone_modules
         docks = [d for d in self.docks.values()
                  if zone.dockWidgetArea(d) == Qt.RightDockWidgetArea and not d.isFloating() and d.isVisible()]
@@ -909,12 +1149,21 @@ class FenetrePrincipale(QMainWindow):
             return
         # Largeur fixe, la même quels que soient les modules : celle réglée à la souris (bord gauche de la
         # colonne), imposée seulement quand la colonne apparaît. Un module plus large fait défiler la colonne.
+        # largeur minimale pour afficher un module en entier (croix de fermeture comprise), ascenseur
+        # vertical inclus, pour ne pas tronquer les cartes derrière lui
+        besoin = self.zone_modules.sizeHint().width() + self.defil_modules.verticalScrollBar().sizeHint().width() + 6
         if not self._colonne_visible:
-            largeur = max(260, min(self.reglages.largeur_modules or 480, int(self.width() * 0.6)))
+            voulu = max(self.reglages.largeur_modules or 480, besoin)
+            largeur = max(260, min(voulu, int(self.width() * 0.6)))
             self._largeur_imposee = True
             self.resizeDocks([self.dock_modules], [largeur], Qt.Horizontal)
             self._largeur_imposee = False
             self._colonne_visible = True
+        elif self.dock_modules.width() < min(besoin, int(self.width() * 0.6)):
+            # un module plus large vient d'arriver : élargir pour le montrer en entier
+            self._largeur_imposee = True
+            self.resizeDocks([self.dock_modules], [min(besoin, int(self.width() * 0.6))], Qt.Horizontal)
+            self._largeur_imposee = False
 
         # Une colonne par position horizontale : on ne règle les hauteurs que des docks empilés.
         pile = sorted((d for d in docks if abs(d.x() - docks[0].x()) < 4), key=lambda d: d.y())
@@ -963,10 +1212,45 @@ class FenetrePrincipale(QMainWindow):
             a.toggled.connect(lambda on, n=nom: self.activer_module(n) if on else self.desactiver_module(n))
 
     def _sur_erreur_module(self, rappel, msg: str) -> None:
+        m = self.mesure_ppm
+        if m is not None and any(r == rappel for _, r in m._abonnements):
+            self.panneau.b_mesure_ppm.setChecked(False)          # ferme le volet, arrête la mesure
+            self.statusBar().showMessage(f"Mesure de l'erreur de la clé arrêtée après une erreur : {msg}", 10_000)
+            return
         nom = self.modules.module_du_rappel(rappel)
         if nom:
             self.desactiver_module(nom)
             self.statusBar().showMessage(f"Module « {nom} » retiré après une erreur : {msg}", 10_000)
+
+    # ================================================================ correction ppm (panneau Réglages)
+    mesure_ppm: CorrectionPPM | None = None
+
+    def _basculer_mesure_ppm(self, ouvert: bool) -> None:
+        """Volet « Mesurer l'erreur de la clé » : l'ancien module Correction PPM y tourne tant qu'il est
+        ouvert ; le fermer l'arrête (un test 4G en cours rétablit fréquence, mode, taux et gain)."""
+        if ouvert and self.mesure_ppm is None:
+            m = CorrectionPPM(self.modules.ctx)
+            try:
+                m.demarrer()
+                self.panneau.placer_mesure_ppm(m.creer_widget())
+            except Exception as exc:
+                log.exception("Mesure de l'erreur de la clé")
+                m._liberer()
+                self.statusBar().showMessage(f"Mesure de l'erreur de la clé impossible : {exc}", 10_000)
+                self.panneau.b_mesure_ppm.setChecked(False)
+                return
+            self.mesure_ppm = m
+            # le volet est en bas du panneau : on fait défiler pour le montrer en entier
+            QTimer.singleShot(100, lambda: self.defil_reglages.ensureWidgetVisible(self.panneau.zone_mesure_ppm, 0, 24))
+        elif not ouvert and self.mesure_ppm is not None:
+            m, self.mesure_ppm = self.mesure_ppm, None
+            try:
+                m.arreter()
+            except Exception:
+                log.exception("Arrêt de la mesure de l'erreur de la clé")
+            finally:
+                m._liberer()
+            self.panneau.placer_mesure_ppm(None)
 
     # ================================================================ divers
     def _afficher_materiel(self) -> None:
@@ -998,15 +1282,30 @@ class FenetrePrincipale(QMainWindow):
             html += f"<p>{i['remarque']}</p>"
         QMessageBox.information(self, "Matériel détecté", html)
 
+    def ouvrir_aide(self, module: str | bool = "") -> None:
+        """Fenêtre d'aide ; avec un nom de module (« ? » de sa barre de titre), à sa page."""
+        if self.fenetre_aide is None:
+            from .aide_fenetre import FenetreAide
+            self.fenetre_aide = FenetreAide(self, {n: c.description for n, (c, _) in self.modules.classes.items()})
+        if module:
+            self.fenetre_aide.montrer_module(module)
+        self.fenetre_aide.show()
+        self.fenetre_aide.raise_()
+        self.fenetre_aide.activateWindow()
+
     def _a_propos(self) -> None:
         QMessageBox.about(self, "SDR Modulaire",
-                          f"<b>SDR Modulaire</b> {__version__}<br>Récepteur SDR à modules — F4HXN<br><br>"
+                          f"<b>SDR Modulaire</b> {__version__}<br>Récepteur SDR à modules<br>F4HXN &amp; Claude Code<br><br>"
                           f"Modes : {', '.join(self.modes)}<br>"
                           f"Modules disponibles : {len(self.modules.classes)}")
 
     def closeEvent(self, ev) -> None:
         r = self.reglages
+        self._basculer_mesure_ppm(False)                # test 4G en cours : réglages rétablis avant de les sauver
         self.moteur.arreter()
+        self._minuterie_grand.stop()
+        for nom in self._en_grand & set(self.docks):    # ouverts en grand : à leur place au prochain démarrage
+            self.docks[nom].show()
         r.modules_actifs = list(self.modules.actifs)
         r.geometrie = bytes(self.saveGeometry().toBase64()).decode()
         r.etat_fenetre = bytes(self.saveState().toBase64()).decode()
@@ -1021,3 +1320,4 @@ class FenetrePrincipale(QMainWindow):
         except Exception:
             log.exception("Sauvegarde des réglages")
         super().closeEvent(ev)
+        self.fermee.emit()

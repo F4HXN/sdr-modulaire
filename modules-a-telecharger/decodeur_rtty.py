@@ -15,6 +15,14 @@ Chaîne de traitement, dans un fil à part (rien de lourd dans le thread DSP) :
   départ, moyenne sur le milieu de chaque bit, contrôle du bit d'arrêt → Baudot (lettres / chiffres,
   retour aux lettres après une espace).
 
+Contrôle d'alternance : un caractère n'est affiché que si mark et space dominent tour à tour (sur ~1 s,
+au moins 55 % du temps l'une des deux tonalités est deux fois plus forte que l'autre, chacune au moins 5 %).
+Deux porteuses fixes ou du bruit ne donnent donc plus de texte au hasard.
+
+Réception multicanal (classe Multicanal) : chaque seconde, les paires de tonalités au bon écart sont
+cherchées dans le spectre ; jusqu'à 12 sont décodées en même temps, une ligne chacune. Un clic sur une
+ligne y cale le décodeur principal. Une ligne sans alternance depuis 20 s est retirée.
+
 Mode USB ou LSB, squelch ouvert. En USB le mark est la tonalité la plus aiguë, en LSB la plus grave :
 le module suit le mode du VFO ; « Inverser » échange les deux (émission en polarité inverse).
 « Accorder » cherche les deux tonalités dans le spectre ; l'AFC suit ensuite une lente dérive.
@@ -34,6 +42,13 @@ DECIM_BIT = 8                    # 8 kHz → 1 kHz après les filtres adaptés
 TAUX_BIT = TAUX // DECIM_BIT
 N_FFT = 8192                     # spectre : ~1 s, 0,98 Hz par case
 F_MIN, F_MAX = 200.0, 3400.0     # plage de recherche des tonalités (Hz audio)
+ALT_TAU = 1000                   # alternance : moyenne sur ~1 s (échantillons à 1 kHz)
+ALT_RAPPORT = 2.0                # une tonalité « domine » si son amplitude est 2 fois l'autre
+ALT_TOTAL, ALT_CHACUNE = 0.55, 0.05
+ALT_BASCULES = 6.0               # passages mark ↔ space par seconde, au moins (RTTY : 12 à 40)
+MAX_CANAUX = 12
+OUBLI_CANAL = 20.0               # s sans alternance avant de retirer une ligne
+ESSAI_CANAL = 5.0                # s pour qu'une paire trouvée dans le spectre montre une alternance
 
 # Réglages proposés : nom, bauds, shift (Hz)
 REGLAGES = [
@@ -114,6 +129,7 @@ class DecodeurRTTY:
         self.snr = None               # dB, signal sur bruit dans la bande des tonalités
         self.caracteres = 0
         self.erreurs = 0              # bits d'arrêt manqués
+        self.alternance = False       # mark et space dominent tour à tour (vrai signal RTTY)
         self._spec_buf = np.zeros(N_FFT, np.float32)
         self._spec_n = 0
         self._dernier_afc = 0
@@ -141,6 +157,11 @@ class DecodeurRTTY:
         self._env = [0.0, 0.0]                               # crête mark, space
         self._bruit = [0.0, 0.0]                             # plancher mark, space
         self._amorce = 0
+        self._dom = [0.0, 0.0]                               # part du temps où mark / space domine
+        self._n_dom = 0                                      # moyenne simple au départ, puis glissante
+        self._bascules = 0.0                                 # passages mark ↔ space par échantillon
+        self._cote = -1                                      # dernière tonalité dominante (0 mark, 1 space)
+        self.alternance = False
         self._v = np.zeros(0)                                # décision (positive = mark)
         self._base = 0                                       # indice absolu de _v[0]
         self._pos = 1.0                                      # où reprendre la recherche du départ
@@ -152,7 +173,8 @@ class DecodeurRTTY:
         return (self.centre + d, self.centre - d) if haut else (self.centre - d, self.centre + d)
 
     # ------------------------------------------------------------- traitement
-    def traiter(self, audio: np.ndarray, taux: int) -> None:
+    def traiter(self, audio: np.ndarray, taux: int) -> np.ndarray:
+        """Décode un bloc ; rend le même audio ramené à 8 kHz (pour la réception multicanal)."""
         with self.verrou:
             if taux != self.taux_entree:
                 self.taux_entree = taux
@@ -170,6 +192,7 @@ class DecodeurRTTY:
             if len(x):
                 self._spectre(x)
                 self._demoduler(x)
+            return x
 
     def _spectre(self, x: np.ndarray) -> None:
         n = len(x)
@@ -206,6 +229,45 @@ class DecodeurRTTY:
         n = 2 * (2 * demi + 1)
         self.snr = float(10 * np.log10(max(sig / (n * bruit) - 1, 0.1)))
 
+    def chercher_tous(self, n: int = MAX_CANAUX) -> list[float]:
+        """Milieux (Hz) des paires de tonalités écartées du shift qui dépassent nettement le bruit,
+        de la plus forte à la plus faible, séparées d'au moins max(vitesse, shift / 2)."""
+        if self.spectre is None:
+            return []
+        hz = TAUX / N_FFT
+        lin = 10 ** (self.spectre / 10)
+        lisse = np.convolve(lin, np.ones(9) / 9, "same")
+        d = int(round(self.shift / 2 / hz))
+        lo, hi = int(F_MIN / hz) + d, int(F_MAX / hz) - d
+        if hi <= lo + 2:
+            return []
+        k = np.arange(lo, hi)
+        score = np.minimum(lisse[k - d], lisse[k + d])
+        bruit = np.median(lisse[int(F_MIN / hz):int(F_MAX / hz)])
+        pics = [i for i in range(1, len(k) - 1)
+                if score[i] >= 4 * bruit and score[i] >= score[i - 1] and score[i] > score[i + 1]]
+        pics.sort(key=lambda i: -score[i])
+        ecart = max(self.bauds, self.shift / 2)
+        trouves: list[float] = []
+        for i in pics:
+            f = self._affiner(lin, int(k[i]), d, bruit)
+            if all(abs(f - g) >= ecart for g in trouves):
+                trouves.append(f)
+                if len(trouves) == n:
+                    break
+        return trouves
+
+    def _affiner(self, lin: np.ndarray, k: int, d: int, bruit: float) -> float:
+        """Barycentre de chaque tonalité (± ½ vitesse), au-dessus du bruit → milieu de la paire (Hz)."""
+        hz = TAUX / N_FFT
+        demi = max(2, int(round(0.5 * self.bauds / hz)))
+        milieux = []
+        for c in (k - d, k + d):
+            j = np.arange(c - demi, c + demi + 1)
+            p = np.maximum(lin[j] - bruit / np.log(2), 0)
+            milieux.append(float((j * p).sum() / p.sum()) if p.sum() > 0 else float(c))
+        return 0.5 * (milieux[0] + milieux[1]) * hz
+
     def chercher(self, autour: float | None = None, ecart: float = 0.0) -> float | None:
         """Milieu de la paire de tonalités écartées du shift la plus forte du spectre (Hz),
         dans toute la plage, ou à ±ecart de `autour`. None si rien ne dépasse nettement le bruit."""
@@ -229,14 +291,7 @@ class DecodeurRTTY:
         bruit = np.median(lisse[int(F_MIN / hz):int(F_MAX / hz)])
         if score[i] < 4 * bruit:                                         # 6 dB
             return None
-        # affinage : barycentre de chaque tonalité (± ½ vitesse), au-dessus du bruit
-        demi = max(2, int(round(0.5 * self.bauds / hz)))
-        milieux = []
-        for c in (k[i] - d, k[i] + d):
-            j = np.arange(c - demi, c + demi + 1)
-            p = np.maximum(lin[j] - bruit / np.log(2), 0)
-            milieux.append(float((j * p).sum() / p.sum()) if p.sum() > 0 else float(c))
-        return 0.5 * (milieux[0] + milieux[1]) * hz
+        return self._affiner(lin, int(k[i]), d, bruit)
 
     def _demoduler(self, x: np.ndarray) -> None:
         f_m, f_s = self.frequences()
@@ -256,9 +311,18 @@ class DecodeurRTTY:
         """ATC « optimale » : crête et plancher suivis pour chaque tonalité, décision pondérée."""
         spb = self.spb
         att, desc, plancher = spb / 4, spb * 16, spb * 48
-        env, bruit = self._env, self._bruit
+        env, bruit, dom = self._env, self._bruit, self._dom
         v = np.empty(len(am))
         for i in range(len(am)):
+            self._n_dom = min(self._n_dom + 1, ALT_TAU)
+            m_dom, s_dom = am[i] > ALT_RAPPORT * as_[i], as_[i] > ALT_RAPPORT * am[i]
+            dom[0] += (m_dom - dom[0]) / self._n_dom
+            dom[1] += (s_dom - dom[1]) / self._n_dom
+            cote = 0 if m_dom else 1 if s_dom else -1
+            bascule = cote >= 0 and self._cote >= 0 and cote != self._cote
+            self._bascules += (bascule - self._bascules) / self._n_dom
+            if cote >= 0:
+                self._cote = cote
             for j, a in ((0, am[i]), (1, as_[i])):
                 if self._amorce == 0:
                     env[j] = bruit[j] = a
@@ -270,6 +334,8 @@ class DecodeurRTTY:
             em, es = env[0] - bruit[0], env[1] - bruit[1]
             v[i] = mc * em - sc * es - 0.25 * (em * em - es * es)
         self._v = np.concatenate((self._v, v))
+        self.alternance = (self._n_dom >= ALT_TAU * 0.3 and dom[0] + dom[1] > ALT_TOTAL and min(dom) > ALT_CHACUNE
+                           and self._bascules * TAUX_BIT >= ALT_BASCULES)
 
     def _moyenne(self, centre: float) -> float:
         """Décision moyennée sur la moitié centrale du bit (indice absolu)."""
@@ -306,7 +372,7 @@ class DecodeurRTTY:
                 self._pos = i + 1
                 continue
             code = sum(1 << k for k, b in enumerate(bits) if b)
-            if self.snr is not None and self.snr >= self.seuil_db:
+            if self.alternance and self.snr is not None and self.snr >= self.seuil_db:
                 c = self.baudot.car(code)
                 if c:
                     self.texte.append(c)
@@ -324,12 +390,102 @@ class DecodeurRTTY:
             return t
 
 
+class Canal:
+    """Une ligne de la réception multicanal : un décodeur calé sur une paire de tonalités."""
+
+    def __init__(self, centre: float, modele: DecodeurRTTY) -> None:
+        self.decodeur = DecodeurRTTY(centre, modele.bauds, modele.shift)
+        for cle in ("mark_haut", "inverse", "usos", "seuil_db"):
+            setattr(self.decodeur, cle, getattr(modele, cle))
+        self.texte = ""
+        self.muet = 0.0               # secondes sans alternance
+        self.age = 0.0
+        self.vu = False               # alternance et vrais caractères vus : la ligne s'affiche
+
+    @property
+    def centre(self) -> float:
+        return self.decodeur.centre
+
+    @property
+    def actif(self) -> bool:
+        d = self.decodeur
+        return d.alternance and d.snr is not None and d.snr >= d.seuil_db
+
+
+class Multicanal:
+    """Jusqu'à MAX_CANAUX émissions RTTY décodées en même temps (audio à 8 kHz). Sans Qt."""
+
+    def __init__(self, principal: DecodeurRTTY) -> None:
+        self.principal = principal    # donne le spectre et les réglages
+        self.verrou = threading.Lock()
+        self.canaux: list[Canal] = []
+        self._n = 0
+        self._reglages = None
+
+    def _cle(self) -> tuple:
+        p = self.principal
+        return (p.bauds, p.shift, p.mark_haut, p.inverse, p.usos, p.seuil_db)
+
+    def vider(self) -> None:
+        with self.verrou:
+            self.canaux.clear()
+
+    def traiter(self, x: np.ndarray) -> None:
+        if not len(x):
+            return
+        with self.verrou:
+            cle = self._cle()
+            if cle != self._reglages:
+                if self._reglages is not None and cle[:2] != self._reglages[:2]:
+                    self.canaux.clear()               # autre vitesse ou autre shift : on recommence
+                else:
+                    for c in self.canaux:
+                        c.decodeur.regler(mark_haut=cle[2], inverse=cle[3], usos=cle[4], seuil_db=cle[5])
+                self._reglages = cle
+            duree = len(x) / TAUX
+            for c in self.canaux:
+                c.decodeur.traiter(x, TAUX)
+                c.texte = (c.texte + c.decodeur.lire_texte())[-400:]
+                c.muet = 0.0 if c.decodeur.alternance else c.muet + duree
+                c.age += duree
+                d = c.decodeur
+                c.vu = c.vu or (d.alternance and d.caracteres >= 4 and d.caracteres > d.erreurs)
+            self._n += len(x)
+            if self._n >= TAUX:                       # une recherche par seconde
+                self._n = 0
+                self._balayer()
+
+    def _balayer(self) -> None:
+        p = self.principal
+        ecart = max(p.bauds, p.shift / 2)
+        garde: list[Canal] = []
+        for c in sorted(self.canaux, key=lambda c: (not c.vu, -len(c.texte), c.muet)):   # doublons après AFC
+            essai_rate = not c.vu and c.age > ESSAI_CANAL
+            if not essai_rate and c.muet < OUBLI_CANAL and all(abs(c.centre - g.centre) >= ecart for g in garde):
+                garde.append(c)
+        self.canaux = sorted(garde, key=lambda c: c.centre)
+        with p.verrou:
+            paires = p.chercher_tous()
+        for f in paires:
+            if len(self.canaux) >= 2 * MAX_CANAUX:   # lignes affichées + paires à l'essai
+                break
+            if all(abs(f - c.centre) >= ecart for c in self.canaux):
+                self.canaux.append(Canal(f, p))
+        self.canaux.sort(key=lambda c: c.centre)
+
+    def lignes(self) -> list[tuple[float, bool, str]]:
+        """(centre Hz, actif, texte) de chaque ligne, de la plus grave à la plus aiguë."""
+        with self.verrou:
+            return [(c.centre, c.actif, c.texte) for c in self.canaux if c.vu][:MAX_CANAUX]
+
+
 # ======================================================================= module
 try:
     from PySide6.QtCore import QPointF, Qt, QTimer
     from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen, QPolygonF, QTextCursor
-    from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel,
-                                   QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
+    from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout,
+                                   QHeaderView, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox,
+                                   QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
     from sdrmod.modules import Module
 except ImportError:                                          # décodeur seul (essais sans Qt)
@@ -343,6 +499,7 @@ class VueTonalites(QWidget):
     def __init__(self, decodeur: DecodeurRTTY, sur_clic) -> None:
         super().__init__()
         self.decodeur = decodeur
+        self.reperes: list[tuple[float, bool]] = []     # lignes du multicanal : (centre, actif)
         self.sur_clic = sur_clic
         self.setMinimumHeight(70)
         self.setMaximumHeight(90)
@@ -371,6 +528,10 @@ class VueTonalites(QWidget):
                    for k, v in enumerate(seg)]
             p.setPen(QPen(QColor(0, 229, 255), 1))
             p.drawPolyline(QPolygonF(pts))
+        for f, actif in self.reperes:
+            x = self._x(f)
+            p.setPen(QPen(QColor(255, 210, 80) if actif else QColor(120, 130, 150), 2))
+            p.drawLine(QPointF(x, h - 8), QPointF(x, h))
         f_m, f_s = d.frequences()
         for f, coul, nom in ((f_m, QColor(255, 122, 26), "M"), (f_s, QColor(57, 255, 159), "S")):
             x = self._x(f)
@@ -385,13 +546,17 @@ class VueTonalites(QWidget):
 
 
 class DecodeurRTTYModule(Module):
+    mode_conseille = "USB"     # pris à l'ouverture si le récepteur est dans un mode numérique (comme SDR Web)
     nom = "Décodeur RTTY"
     description = ("Télétype RTTY (Baudot) décodé depuis l'audio USB ou LSB : 45,45 Bd / 170 Hz des radioamateurs, "
-                   "50 Bd / 450 Hz du DWD… Accord automatique sur les tonalités, AFC, ATC contre l'évanouissement.")
+                   "50 Bd / 450 Hz du DWD… Réception multicanal (jusqu'à 12 émissions à la fois, une ligne chacune), "
+                   "accord automatique, AFC, ATC contre l'évanouissement, texte seulement si mark et space alternent.")
 
     def demarrer(self) -> None:
         self.decodeur = DecodeurRTTY()
         self.decodeur.mark_haut = self.ctx.mode() != "LSB"
+        self.multi = Multicanal(self.decodeur)
+        self.multi_actif = True
         self.mode = self.ctx.mode()
         self.journal = None
         self._file: queue.Queue = queue.Queue(maxsize=64)
@@ -427,7 +592,9 @@ class DecodeurRTTYModule(Module):
                 break
             audio, taux = tache
             self.silence = not np.any(audio)
-            self.decodeur.traiter(audio, taux)
+            x = self.decodeur.traiter(audio, taux)
+            if self.multi_actif:
+                self.multi.traiter(x)
 
     # ------------------------------------------------------------- interface
     def creer_widget(self) -> QWidget:
@@ -478,13 +645,48 @@ class DecodeurRTTYModule(Module):
         self.vue = VueTonalites(d, self._clic_spectre)
         lay.addWidget(self.vue)
 
+        ligne = QHBoxLayout()
+        self.c_multi = QCheckBox("Réception multicanal")
+        self.c_multi.setChecked(self.multi_actif)
+        self.c_multi.setToolTip(f"Décode jusqu'à {MAX_CANAUX} émissions RTTY à la fois entre "
+                                f"{F_MIN:.0f} et {F_MAX:.0f} Hz, une ligne chacune ; "
+                                "un clic sur une ligne y cale le décodeur principal")
+        self.c_multi.toggled.connect(self._basculer_multi)
+        self.l_multi = QLabel("")
+        self.l_multi.setStyleSheet("color: gray")
+        ligne.addWidget(self.c_multi)
+        ligne.addStretch(1)
+        ligne.addWidget(self.l_multi)
+        lay.addLayout(ligne)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Centre (Hz)", "État", "Texte reçu · cliquer pour suivre"])
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setWordWrap(False)
+        self.table.setFont(QFont("DejaVu Sans Mono", 10))
+        entete = self.table.horizontalHeader()
+        entete.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        entete.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        entete.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().setDefaultSectionSize(self.table.fontMetrics().lineSpacing() + 6)
+        self.table.cellClicked.connect(self._suivre_ligne)
+        self.table.setMinimumHeight(4 * self.table.verticalHeader().defaultSectionSize())
+
         self.zone = QPlainTextEdit()
         self.zone.setReadOnly(True)
         self.zone.setFont(QFont("DejaVu Sans Mono", 11))
         self.zone.setMaximumBlockCount(3000)
         self.zone.setPlaceholderText("USB ou LSB, squelch ouvert : calez-vous sur une émission RTTY puis « Accorder »…")
         self.zone.setMinimumHeight(5 * self.zone.fontMetrics().lineSpacing())
-        lay.addWidget(self.zone, 1)
+        self.partage = QSplitter(Qt.Orientation.Vertical)
+        self.partage.addWidget(self.table)
+        self.partage.addWidget(self.zone)
+        self.partage.setChildrenCollapsible(False)
+        self.partage.setSizes([180, 220])
+        lay.addWidget(self.partage, 1)
 
         self.etat = QLabel("—")
         self.etat.setWordWrap(True)
@@ -563,6 +765,44 @@ class DecodeurRTTYModule(Module):
             self.c_reglage.setCurrentIndex(connu[0] if connu else len(REGLAGES))
             self.c_reglage.blockSignals(False)
 
+    def _basculer_multi(self, actif: bool) -> None:
+        self.multi_actif = actif
+        if not actif:
+            self.multi.vider()
+        self.table.setVisible(actif)
+
+    def _suivre_ligne(self, rangee: int, _colonne: int) -> None:
+        item = self.table.item(rangee, 0)
+        if item is not None:
+            self.decodeur.regler(centre=float(item.data(Qt.ItemDataRole.UserRole)))
+
+    def _remplir_table(self) -> None:
+        lignes = self.multi.lignes() if self.multi_actif else []
+        self.vue.reperes = [(f, a) for f, a, _t in lignes]
+        if not self.multi_actif:
+            self.l_multi.setText("")
+            return
+        actifs = sum(a for _f, a, _t in lignes)
+        self.l_multi.setText(f"{actifs} en réception · {len(lignes)}/{MAX_CANAUX} lignes")
+        suivi = self.decodeur.centre
+        largeur = max(20, self.table.columnWidth(2) // max(1, self.table.fontMetrics().horizontalAdvance("M")))
+        self.table.setRowCount(len(lignes))
+        for r, (f, actif, texte) in enumerate(lignes):
+            valeurs = (f"{f:7.1f}", "● RX" if actif else "○ —",
+                       texte.replace("\n", " ")[-largeur:])
+            for c, v in enumerate(valeurs):
+                item = self.table.item(r, c)
+                if item is None:
+                    item = QTableWidgetItem()
+                    self.table.setItem(r, c, item)
+                if item.text() != v:
+                    item.setText(v)
+                item.setForeground(QColor(255, 210, 80) if actif else QColor(150, 160, 175))
+            self.table.item(r, 0).setData(Qt.ItemDataRole.UserRole, f)
+            suivie = abs(f - suivi) < max(10.0, self.decodeur.bauds / 2)
+            for c in range(3):
+                self.table.item(r, c).setBackground(QColor(60, 45, 20) if suivie else QColor(0, 0, 0, 0))
+
     def _clic_spectre(self, f: float) -> None:
         # un clic près d'une tonalité : on cherche la paire la plus proche, sinon on prend le clic tel quel
         trouve = self.decodeur.chercher(f, max(40.0, 0.6 * self.decodeur.shift))
@@ -587,6 +827,7 @@ class DecodeurRTTYModule(Module):
                 self.journal.flush()
         if not self.s_centre.hasFocus():
             self.s_centre.setValue(int(round(d.centre)))
+        self._remplir_table()
         self.vue.update()
         if self.mode not in ("USB", "LSB"):
             self.etat.setText(f"Mode {self.mode} : passez en USB ou LSB pour décoder")
@@ -597,7 +838,7 @@ class DecodeurRTTYModule(Module):
         else:
             f_m, f_s = d.frequences()
             perdus = f" · {self.perdus} blocs perdus" if self.perdus else ""
-            calme = "" if d.snr >= d.seuil_db else " · sous le seuil"
+            calme = ("" if d.snr >= d.seuil_db else " · sous le seuil") + ("" if d.alternance else " · pas d'alternance")
             self.etat.setText(f"Mark {f_m:.0f} Hz · space {f_s:.0f} Hz · S/B {d.snr:.0f} dB{calme} · "
                               f"{d.caracteres} car. · {d.erreurs} err. d'arrêt{perdus}")
 

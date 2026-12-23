@@ -275,8 +275,8 @@ class SMetre(Module):
             b.setCheckable(True)
             b.setChecked(v == self.vue)
             b.setStyleSheet("QPushButton { padding: 4px 8px; font-size: 12px; font-weight: 600; border-radius: 6px; "
-                            "border: 1px solid rgba(255,255,255,.25); background: #0d1520; color: #e6f4ff; }"
-                            "QPushButton:checked { color: #03060d; background: #00e5ff; border-color: #00e5ff; }")
+                            "border: 1px solid #2f4694; background: #14245a; color: #e6edff; }"
+                            "QPushButton:checked { color: #ffffff; background: #2c4fc0; border-color: #7f9cff; }")
             b.clicked.connect(lambda _c=False, v=v: self._choisir_vue(v))
             self.b_vues[v] = b
             choix.addWidget(b)

@@ -470,6 +470,7 @@ class JaugesACARS(QWidget):
 
 # ======================================================================= module
 class DecodeurACARSModule(Module):
+    mode_conseille = "AM"     # pris à l'ouverture si le récepteur est dans un mode numérique (comme SDR Web)
     nom = "Décodeur ACARS"
     description = ("Messages ACARS des avions et des stations sol (VHF AM, 131 MHz) : immatriculation, vol, label, "
                    "texte. Fréquences d'Europe (131,525 à 131,850 MHz, ou 136,750 à 136,900 MHz) décodées ensemble.")

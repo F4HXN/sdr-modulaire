@@ -15,8 +15,11 @@ Sur les 100 trames bruitées de « gen_packets -n 100 » (Dire Wolf) : 72 trames
 Même algorithme dans SDR Web (web/aprs.js).
 
 Carte des stations : positions APRS lues (non compressé, compressé, Mic-E, objets, items), comme
-la carte de l'ADS-B. Fond de carte : côtes et frontières du monde, Natural Earth 1:50m (domaine
+la carte de l'ADS-B. Fond radar : côtes et frontières du monde, Natural Earth 1:50m (domaine
 public), simplifiées.
+Fond au choix (liste en haut à droite de la carte, depuis le 12/12/2026) : radar dessiné, ou tuiles
+OpenStreetMap, OSM France, OpenTopoMap ou OpenStreetMap sombre (sdrmod/fond_carte.py de l'application ;
+fond radar seul avec une application plus ancienne). Projection de Mercator.
 """
 
 from __future__ import annotations
@@ -29,15 +32,20 @@ import threading
 import time
 
 import numpy as np
-from PySide6.QtCore import QByteArray, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen, QPolygonF
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox, QHBoxLayout,
                                QHeaderView, QLabel, QListWidget, QPushButton, QSizePolicy, QSplitter,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 from scipy import signal
 
 from sdrmod.dsp import Decimateur, NCO, plan_decimation
 from sdrmod.modules import Module
+
+try:                                    # fond de carte OpenStreetMap (application du 12/12/2026 ou plus récente)
+    from sdrmod.fond_carte import FondCarte
+except ImportError:                     # application plus ancienne : fond radar seul
+    FondCarte = None
 
 # ======================================================================= démodulateur AFSK
 TAUX_AFSK = 24_000
@@ -320,19 +328,38 @@ class CarteStations(QWidget):
         self._glisse = None
         self._cotes = [self._decoder(l) for l in CARTE["cotes"]]
         self._frontieres = [self._decoder(l) for l in CARTE["frontieres"]]
+        self.fond = FondCarte(self) if FondCarte is not None else None   # liste des fonds, tuiles
 
     @staticmethod
     def _decoder(l):
         v = np.cumsum(np.array(l, dtype=np.float64).reshape(-1, 2), axis=0) / 100   # colonnes lon, lat
         return v, (v[:, 1].min(), v[:, 1].max(), v[:, 0].min(), v[:, 0].max())
 
+    # Projection de Mercator (celle des tuiles) : S = largeur du monde en pixels ; km_px = échelle au centre.
+    @property
+    def km_px(self) -> float:
+        return 40075.016686 * math.cos(math.radians(self.lat0)) / self.S
+
+    @km_px.setter
+    def km_px(self, v: float) -> None:
+        self.S = 40075.016686 * math.cos(math.radians(self.lat0)) / v
+
+    def _km_min(self, defaut: float) -> float:
+        return self.fond.km_px_min(defaut) if self.fond is not None else defaut
+
+    @staticmethod
+    def _my(lat):
+        p = np.radians(np.clip(lat, -85.05, 85.05))
+        return (1 - np.log(np.tan(p) + 1 / np.cos(p)) / np.pi) / 2
+
     def vers_ecran(self, lat, lon):
-        return QPointF(self.width() / 2 + (lon - self.lon0) * math.cos(math.radians(self.lat0)) * self.KM_DEG / self.km_px,
-                       self.height() / 2 - (lat - self.lat0) * self.KM_DEG / self.km_px)
+        return QPointF(self.width() / 2 + (lon - self.lon0) / 360 * self.S,
+                       self.height() / 2 + float(self._my(lat) - self._my(self.lat0)) * self.S)
 
     def vers_geo(self, x, y):
-        lat = self.lat0 - (y - self.height() / 2) * self.km_px / self.KM_DEG
-        return lat, self.lon0 + (x - self.width() / 2) * self.km_px / (self.KM_DEG * math.cos(math.radians(self.lat0)))
+        yy = float(self._my(self.lat0)) + (y - self.height() / 2) / self.S
+        lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * yy))))
+        return lat, self.lon0 + (x - self.width() / 2) / self.S * 360
 
     def centrer(self):
         pos = self.stations
@@ -344,13 +371,13 @@ class CarteStations(QWidget):
         rayon = 50.0
         for s in pos:
             rayon = max(rayon, distance_km(self.lat0, self.lon0, s["lat"], s["lon"]) * 1.15)
-        self.km_px = max(0.05, min(50.0, 2 * rayon / max(1, min(self.width(), self.height()))))
+        self.km_px = max(self._km_min(0.05), min(50.0, 2 * rayon / max(1, min(self.width(), self.height()))))
         self.update()
 
     def wheelEvent(self, e):
         x, y = e.position().x(), e.position().y()
         lat, lon = self.vers_geo(x, y)
-        self.km_px = max(0.05, min(50.0, self.km_px * (1 / 1.2 if e.angleDelta().y() > 0 else 1.2)))
+        self.km_px = max(self._km_min(0.05), min(50.0, self.km_px * (1 / 1.2 if e.angleDelta().y() > 0 else 1.2)))
         q = self.vers_ecran(lat, lon)
         self.lat0, self.lon0 = self.vers_geo(self.width() / 2 + q.x() - x, self.height() / 2 + q.y() - y)
         self.update()
@@ -367,6 +394,7 @@ class CarteStations(QWidget):
             self._glisse[2] = True
         if self._glisse[2]:
             self.lat0, self.lon0 = self.vers_geo(self.width() / 2 - dx, self.height() / 2 - dy)
+            self.lat0 = max(-80.0, min(80.0, self.lat0))
             self._glisse[:2] = [x, y]
             self.update()
 
@@ -393,39 +421,42 @@ class CarteStations(QWidget):
         g.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
         g.fillRect(self.rect(), QColor("#040912"))
+        tuiles = self.fond is not None and self.fond.dessiner(g, W, H, self.lat0, self.lon0, self.S)
         mono = QFont("monospace")
         mono.setPixelSize(11)
         g.setFont(mono)
 
         ref = self.station or (self.lat0, self.lon0)
         c = self.vers_ecran(*ref)
-        pas = next((p for p in (5, 10, 25, 50, 100, 200, 500) if p / self.km_px > 70), 500)
-        g.setPen(QPen(QColor(57, 255, 159, 40), 1))
+        pas = next((p for p in (0.1, 0.2, 0.5, 1, 2, 5, 10, 25, 50, 100, 200, 500) if p / self.km_px > 70), 500)
+        clair = tuiles and self.fond.fond.get("clair")       # plan clair : cercles en bleu foncé
+        g.setPen(QPen(QColor(0, 70, 110, 130) if clair else QColor(57, 255, 159, 40), 1))
         for i in range(1, 13):
             r = i * pas / self.km_px
             g.drawEllipse(c, r, r)
-        g.setPen(QColor(57, 255, 159, 140))
+        g.setPen(QColor(0, 50, 90, 235) if clair else QColor(57, 255, 159, 140))
         for i in range(1, 13):
-            g.drawText(QPointF(c.x() + 4, c.y() - i * pas / self.km_px - 3), f"{i * pas} km")
+            g.drawText(QPointF(c.x() + 4, c.y() - i * pas / self.km_px - 3), f"{i * pas:g} km".replace(".", ","))
         g.setPen(QPen(QColor(57, 255, 159, 20), 1))
         g.drawLine(QPointF(c.x(), 0), QPointF(c.x(), H))
         g.drawLine(QPointF(0, c.y()), QPointF(W, c.y()))
 
         for lignes, couleur, tirets in ((self._cotes, QColor(0, 229, 255, 140), False),
                                         (self._frontieres, QColor(0, 229, 255, 72), True)):
+            if tuiles:                      # les tuiles ont déjà leurs côtes et frontières
+                break
             stylo = QPen(couleur, 1.2 if not tirets else 1)
             if tirets:
                 stylo.setDashPattern([4, 4])
             g.setPen(stylo)
             lat_h, lon_g = self.vers_geo(0, 0)
             lat_b, lon_d = self.vers_geo(W, H)
-            kx = math.cos(math.radians(self.lat0)) * self.KM_DEG / self.km_px
-            ky = self.KM_DEG / self.km_px
+            my0 = float(self._my(self.lat0))
             for v, (a, b, c_, d) in lignes:
                 if b < lat_b or a > lat_h or d < lon_g or c_ > lon_d:
                     continue
-                xs = W / 2 + (v[:, 0] - self.lon0) * kx
-                ys = H / 2 - (v[:, 1] - self.lat0) * ky
+                xs = W / 2 + (v[:, 0] - self.lon0) / 360 * self.S
+                ys = H / 2 + (self._my(v[:, 1]) - my0) * self.S
                 g.drawPolyline(QPolygonF([QPointF(x, y) for x, y in zip(xs.tolist(), ys.tolist())]))
 
         if self.station:
@@ -569,69 +600,6 @@ class FenetreCarteAPRS(QWidget):
                 self.tableau.selectRow(i)
 
 
-# ======================================================================= fenêtre agrandie
-class FenetreAPRS(QWidget):
-    """Trames en grand, dans une fenêtre à part (comme celle du Décodeur CW) : déplaçable et
-    redimensionnable ; taille, place et police retenues (fenetre.json dans le dossier du module)."""
-
-    def __init__(self, module: "DecodeurAPRS") -> None:
-        super().__init__(None, Qt.WindowType.Window)
-        self.module = module
-        self.setWindowTitle("Décodeur APRS — SDR Modulaire")
-        self.resize(1000, 480)
-        lay = QVBoxLayout(self)
-        self.liste = QListWidget()
-        self.liste.setWordWrap(True)
-        self.taille = 14
-        self.liste.setFont(QFont("DejaVu Sans Mono", self.taille))
-        lay.addWidget(self.liste, 1)
-        self.etat = QLabel("—")
-        self.etat.setWordWrap(True)
-        lay.addWidget(self.etat)
-        ligne = QHBoxLayout()
-        moins, plus = QPushButton("A−"), QPushButton("A+")
-        moins.setToolTip("Texte plus petit")
-        plus.setToolTip("Texte plus grand")
-        moins.clicked.connect(lambda: self._police(-2))
-        plus.clicked.connect(lambda: self._police(+2))
-        b_eff = QPushButton("Effacer")
-        b_eff.clicked.connect(module.effacer)
-        b_cop = QPushButton("Copier")
-        b_cop.clicked.connect(module.copier)
-        reduire = QPushButton("Réduire")
-        reduire.setToolTip("Fermer la fenêtre : les trames restent dans le panneau du module")
-        reduire.clicked.connect(self.close)
-        for b in (moins, plus, b_eff, b_cop):
-            ligne.addWidget(b)
-        ligne.addStretch(1)
-        ligne.addWidget(reduire)
-        lay.addLayout(ligne)
-        self._relire()
-
-    def _fichier(self):
-        return self.module.ctx.dossier_donnees("decodeur_aprs") / "fenetre.json"
-
-    def _relire(self) -> None:
-        try:
-            g = json.loads(self._fichier().read_text(encoding="utf-8"))
-            self.restoreGeometry(QByteArray.fromBase64(g["geometrie"].encode()))
-            self._police(g.get("taille", self.taille) - self.taille)
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-
-    def _police(self, delta: int) -> None:
-        self.taille = max(8, min(48, self.taille + delta))
-        self.liste.setFont(QFont("DejaVu Sans Mono", self.taille))
-
-    def closeEvent(self, evenement) -> None:
-        try:
-            self._fichier().write_text(json.dumps({"geometrie": bytes(self.saveGeometry().toBase64()).decode(),
-                                                   "taille": self.taille}), encoding="utf-8")
-        except OSError:
-            pass
-        super().closeEvent(evenement)
-
-
 # ======================================================================= module
 FREQUENCES = [(144_800_000, "144,800 MHz · Europe"), (144_390_000, "144,390 MHz · Amérique du Nord"),
               (145_825_000, "145,825 MHz · ISS")]
@@ -639,6 +607,7 @@ TAUX_CANAL = 48_000
 
 
 class DecodeurAPRS(Module):
+    mode_conseille = "NFM"     # pris à l'ouverture si le récepteur est dans un mode numérique (comme SDR Web)
     nom = "Décodeur APRS"
     description = ("Trames APRS (AFSK 1200 bauds) décodées sans logiciel externe, sur 144,800 MHz ou une "
                    "autre fréquence APRS de la bande reçue, même si le VFO écoute ailleurs.")
@@ -651,7 +620,6 @@ class DecodeurAPRS(Module):
                      "crete": None, "bruit": None, "abimees": 0, "calcul": 0.0}
         self.nombre = 0
         self.journal = None
-        self.fenetre = None
         self.carte = None
         self.stations: dict[str, dict] = {}       # indicatif (ou nom d'objet) → station placée
         self.station = self._lire_station()
@@ -743,6 +711,7 @@ class DecodeurAPRS(Module):
         lay.addWidget(self.diag)
         self.liste = QListWidget()
         self.liste.setWordWrap(True)
+        self.agrandi, self.police_colonne = False, self.liste.font()
         hauteur = self.liste.fontMetrics().lineSpacing()
         self.liste.setMaximumHeight(9 * hauteur)
         lay.addWidget(self.liste)
@@ -751,16 +720,13 @@ class DecodeurAPRS(Module):
         effacer.clicked.connect(self.effacer)
         copier = QPushButton("Copier")
         copier.clicked.connect(self.copier)
-        agrandir = QPushButton("Agrandir")
-        agrandir.setToolTip("Ouvre les trames en grand dans une fenêtre déplaçable et redimensionnable")
-        agrandir.clicked.connect(self.agrandir)
         b_carte = QPushButton("Carte")
         b_carte.setToolTip("Stations APRS reçues sur une carte, comme les avions de l'ADS-B")
         b_carte.clicked.connect(self.ouvrir_carte)
         self.c_journal = QCheckBox("Journal")
         self.c_journal.setToolTip("Enregistre les trames, horodatées, dans le dossier du module")
         self.c_journal.toggled.connect(self._basculer_journal)
-        for b in (effacer, copier, agrandir, b_carte, self.c_journal):
+        for b in (effacer, copier, b_carte, self.c_journal):
             boutons.addWidget(b)
         lay.addLayout(boutons)
         self.minuterie = QTimer(w, interval=250, timeout=self._rafraichir)
@@ -818,19 +784,8 @@ class DecodeurAPRS(Module):
         self.carte.raise_()
         self.carte.activateWindow()
 
-    def agrandir(self) -> None:
-        if self.fenetre is None:
-            self.fenetre = FenetreAPRS(self)
-            for i in range(self.liste.count()):
-                self.fenetre.liste.addItem(self.liste.item(i).text())
-        self.fenetre.show()
-        self.fenetre.raise_()
-        self.fenetre.activateWindow()
-
     def effacer(self) -> None:
         self.liste.clear()
-        if self.fenetre is not None:
-            self.fenetre.liste.clear()
 
     def copier(self) -> None:
         QGuiApplication.clipboard().setText(
@@ -841,6 +796,10 @@ class DecodeurAPRS(Module):
         self.ctx.regler_frequence(self.frequence)
 
     def _rafraichir(self) -> None:
+        agrandi = isinstance(self.liste.window(), QDockWidget)     # par l'icône de la barre de titre : texte plus gros
+        if agrandi != self.agrandi:
+            self.agrandi = agrandi
+            self.liste.setFont(QFont("DejaVu Sans Mono", 12) if agrandi else self.police_colonne)
         while True:
             try:
                 texte = self.trames.get_nowait()
@@ -851,10 +810,9 @@ class DecodeurAPRS(Module):
             if nouvelle_position and self.carte is not None and self.carte.isVisible():
                 self.carte.actualiser()
             ligne = f"{time.strftime('%H:%M:%S')}  {texte}"
-            for liste in [self.liste] + ([self.fenetre.liste] if self.fenetre is not None else []):
-                liste.insertItem(0, ligne)
-                if liste.count() > 500:
-                    liste.takeItem(500)
+            self.liste.insertItem(0, ligne)
+            if self.liste.count() > 500:
+                self.liste.takeItem(500)
             if self.journal:
                 self.journal.write(ligne + "\n")
                 self.journal.flush()
@@ -874,8 +832,6 @@ class DecodeurAPRS(Module):
                               f"calcul {100 * e['calcul']:.0f} %")
         else:
             self.diag.setText("")
-        if self.fenetre is not None and self.fenetre.isVisible():
-            self.fenetre.etat.setText(texte)
         if self.carte is not None and self.carte.isVisible():
             self.carte.carte.update()               # ancienneté des stations
 
@@ -896,9 +852,6 @@ class DecodeurAPRS(Module):
         self._fil.join(timeout=2)
         if hasattr(self, "minuterie"):
             self.minuterie.stop()
-        if self.fenetre is not None:
-            self.fenetre.close()
-            self.fenetre = None
         if self.carte is not None:
             self.carte.close()
             self.carte.deleteLater()

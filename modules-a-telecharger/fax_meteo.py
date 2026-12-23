@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MIT
 """Fax météo (WEFAX) pour SDR Modulaire : les cartes météo des stations en ondes courtes.
 
+Repris d'un décodeur du même auteur (wefax.py), avec la même liste de stations.
 Standard des stations (DWD Pinneberg, Northwood, Athènes, Boston…) : 120 lignes par minute, IOC 576
 (1 810 points par ligne), modulation de fréquence ±400 Hz autour de la fréquence annoncée (noir en
 dessous, blanc au-dessus : 1 500 / 2 300 Hz en USB avec la radio 1,9 kHz plus bas). Une carte commence
 par le signal de départ (noir et blanc alternés à 300 Hz pendant 5 s), puis une trentaine de secondes
 de phasage (une impulsion par ligne qui marque le bord gauche), et finit par le signal d'arrêt (450 Hz).
 
-Le module extrait lui-même le canal de la station dans les IQ (NCO, décimation à 12 kHz, passe-bas à
+Avec une radio reliée par le son, la station est prise dans son son, en USB. Avec une clé, le
+module extrait lui-même le canal de la station dans les IQ (NCO, décimation à 12 kHz, passe-bas à
 1 kHz, discriminateur) : le mode du VFO n'a pas d'importance, il suffit que la station soit dans la bande
 reçue (clé qui reçoit les ondes courtes, échantillonnage direct ou convertisseur). Le décodeur attend le
 signal de départ, cale le bord gauche et la pente (petit écart d'horloge avec l'émetteur) sur les lignes
@@ -320,6 +322,7 @@ class VueCarte(QWidget):
 
 
 class FaxMeteoModule(Module):
+    mode_conseille = "USB"     # pris à l'ouverture si le récepteur est dans un mode numérique (comme SDR Web)
     nom = "Fax météo (WEFAX)"
     description = ("Cartes météo en ondes courtes (DWD Pinneberg, Northwood, Athènes, Boston…) : 120 lignes/min, "
                    "IOC 576, calage automatique sur le phasage, PNG enregistrés. Station choisie dans une liste.")
@@ -328,21 +331,35 @@ class FaxMeteoModule(Module):
         self.decodeur = DecodeurFax()
         self.dossier = self.ctx.dossier_donnees("fax_meteo")
         self.choix = 1                                   # DWD 7 880 kHz
-        self.vfo = self.ctx.frequence()
+        self.vfo, self.mode = self.ctx.frequence(), self.ctx.mode()
         self.blocs: queue.Queue = queue.Queue(maxsize=32)
         self.etat = {"instant": 0.0, "couvert": False, "perdus": 0, "niveau": None, "bruit": None, "calcul": 0.0}
         self._actif = True
         self._fil = threading.Thread(target=self._boucle, name="fax-meteo", daemon=True)
         self._fil.start()
         self.abonner("iq", self._sur_iq)
+        self.abonner("audio", self._sur_audio)
         self.abonner("vfo", self._sur_vfo)
 
     def frequence(self) -> float:
         """Fréquence annoncée décodée : celle de la station, ou VFO + 1,9 kHz (USB)."""
         return STATIONS[self.choix][1] if self.choix < len(STATIONS) else self.vfo + DECALAGE_USB
 
-    def _sur_vfo(self, f: float, _mode: str) -> None:
-        self.vfo = f
+    def _sur_vfo(self, f: float, mode: str) -> None:
+        self.vfo, self.mode = f, mode
+
+    def _source_son(self) -> bool:
+        return bool(getattr(self.ctx, "source_son", lambda: False)())      # absent d'une appli plus ancienne
+
+    def _sans_accord(self) -> bool:
+        """Son du PC, son réseau, fichier : l'application n'y connaît pas la fréquence reçue."""
+        fenetre = getattr(self.ctx, "_fenetre", None)
+        return fenetre is not None and fenetre.reglages.source in getattr(fenetre, "SANS_ACCORD", ())
+
+    def _sur_audio(self, audio: np.ndarray, taux: int) -> None:
+        """Radio reliée par le son : pas d'IQ, la station est une tonalité du son, 1,9 kHz au-dessus du VFO en USB."""
+        if self._source_son():
+            self._sur_iq(audio.copy(), None, taux)
 
     def _sur_iq(self, iq: np.ndarray, centre: float, taux: int) -> None:
         try:
@@ -362,20 +379,29 @@ class FaxMeteoModule(Module):
             iq, centre, taux = tache
             debut = time.perf_counter()
             f = self.frequence()
-            couvert = abs(f - centre) + 3_000 < 0.42 * taux
+            son = centre is None
+            if son:
+                libre = self._sans_accord()         # fréquence inconnue ici : la radio est réglée à la main
+                centre = f - DECALAGE_USB if libre else self.vfo
+                couvert = libre or (self.mode == "USB" and 1_000 <= f - centre <= 3_000)
+            else:
+                couvert = abs(f - centre) + 3_000 < 0.42 * taux
             self.etat.update(instant=time.monotonic(), couvert=couvert)
             if not couvert:
                 bande = None
                 continue
-            if bande is None or bande[:2] != (centre, taux):
-                d1, d2 = plan_decimation(taux, 48_000)
-                inter = taux / d1
+            if bande is None or bande != (centre, taux, son):
+                if not son:
+                    d1, d2 = plan_decimation(taux, 48_000)
+                    inter = taux / d1
                 nco = NCO(taux)
-                dec1, dec2 = Decimateur(d1, taux, 0.42 * inter), Decimateur(d2, inter, 6_000)
+                if not son:
+                    dec1, dec2 = Decimateur(d1, taux, 0.42 * inter), Decimateur(d2, inter, 6_000)
                 dec3 = Decimateur(4, 48_000, 2_500)
             nco.freq = f - centre
-            bande = (centre, taux)
-            z = dec3.traiter(dec2.traiter(dec1.traiter(nco.melanger(iq))))
+            bande = (centre, taux, son)
+            z = nco.melanger(iq.astype(np.complex64) if son else iq)
+            z = dec3.traiter(z if son else dec2.traiter(dec1.traiter(z)))
             if not len(z):
                 continue
             p = 10 * np.log10(float(np.mean(np.abs(z) ** 2)) + 1e-20)
@@ -397,13 +423,10 @@ class FaxMeteoModule(Module):
             self.c_station.addItem(f"{nom} · {f / 1000:g} kHz".replace(".", ","))
         self.c_station.addItem("Fréquence du VFO (USB, +1,9 kHz)")
         self.c_station.setCurrentIndex(self.choix)
-        self.c_station.setToolTip("Station décodée : le module extrait son canal des IQ, quel que soit le mode du VFO")
+        self.c_station.setToolTip("Choisir une station : la réception démarre et s'accorde toute seule.\nLa choisir à nouveau y ramène le récepteur.")
         self.c_station.currentIndexChanged.connect(self._changer_station)
-        accorder = QPushButton("Accorder")
-        accorder.setToolTip("VFO en USB 1,9 kHz sous la fréquence annoncée, pour écouter la station")
-        accorder.clicked.connect(self.accorder)
+        self.c_station.activated.connect(lambda _i: self.accorder())      # choix à la souris : accord aussitôt
         ligne.addWidget(self.c_station, 1)
-        ligne.addWidget(accorder)
         lay.addLayout(ligne)
         self.vue = VueCarte(self.decodeur.regler_bord_gauche)
         lay.addWidget(self.vue, 1)
@@ -448,7 +471,7 @@ class FaxMeteoModule(Module):
         ligne.addWidget(sauver)
         ligne.addWidget(dossier)
         lay.addLayout(ligne)
-        aide = QLabel("Ondes courtes : clé qui reçoit la HF (RTL-SDR Blog V4, échantillonnage direct) ou convertisseur. "
+        aide = QLabel("Ondes courtes : radio reliée par le son, clé qui reçoit la HF (RTL-SDR Blog V4, échantillonnage direct) ou convertisseur. "
                       "Horaires des cartes : programme de chaque station (DWD : dwd.de, « Seefunk »).")
         aide.setWordWrap(True)
         aide.setStyleSheet("color: gray")
@@ -467,10 +490,15 @@ class FaxMeteoModule(Module):
         f = self.frequence()
         if self.choix >= len(STATIONS):
             return
-        taux = self.ctx.taux()
+        if not self._en_marche():        # d'abord la source : à son départ, une radio impose sa fréquence
+            self.ctx.demarrer_reception()
         self.ctx.regler_mode("USB")
-        self.ctx.regler_frequence(f - DECALAGE_USB + taux)       # force le recentrage de la clé…
+        if not self._source_son():
+            self.ctx.regler_frequence(f - DECALAGE_USB + self.ctx.taux())     # force le recentrage de la clé…
         self.ctx.regler_frequence(f - DECALAGE_USB)              # … VFO 1,9 kHz sous la fréquence annoncée
+
+    def _en_marche(self) -> bool:
+        return bool(getattr(self.ctx, "en_marche", lambda: True)())
 
     @staticmethod
     def _qimage(gris: np.ndarray):
@@ -499,9 +527,10 @@ class FaxMeteoModule(Module):
             self.vue.montrer(self._qimage(gris))
         e = self.etat
         if time.monotonic() - e["instant"] > 1.5:
-            self.statut.setText("En attente des échantillons du récepteur.")
+            self.statut.setText("En attente des échantillons du récepteur." if self._en_marche() else
+                                "Réception arrêtée : choisissez une station pour démarrer.")
         elif not e["couvert"]:
-            self.statut.setText(f"{self.frequence() / 1000:g} kHz n'est pas dans la bande reçue : cliquez sur « Accorder » "
+            self.statut.setText(f"{self.frequence() / 1000:g} kHz n'est pas dans la bande reçue : choisissez une station "
                                 "(clé qui reçoit la HF ou convertisseur).".replace(".", ","))
         else:
             self.statut.setText(d.statut())

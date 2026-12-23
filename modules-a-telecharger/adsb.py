@@ -9,7 +9,10 @@ Nécessite 2,4 MS/s : le bouton « Accorder sur 1090 MHz » règle le taux, le g
 Aucune dépendance en plus de SDR Modulaire (numpy, PySide6). Fichier autonome : il peut
 être copié tel quel dans ~/.config/sdr-modulaire/modules/.
 
-Fond de carte : côtes et frontières du monde, Natural Earth 1:50m (domaine public), simplifiées.
+Fond radar : côtes et frontières du monde, Natural Earth 1:50m (domaine public), simplifiées.
+Fond au choix (liste en haut à droite de la carte, depuis le 12/12/2026) : radar dessiné, ou tuiles
+OpenStreetMap, OSM France, OpenTopoMap ou OpenStreetMap sombre (sdrmod/fond_carte.py de l'application ;
+fond radar seul avec une application plus ancienne). Projection de Mercator.
 """
 
 from __future__ import annotations
@@ -29,6 +32,11 @@ from PySide6.QtWidgets import (
 )
 
 from sdrmod.modules import Module
+
+try:                                    # fond de carte OpenStreetMap (application du 12/12/2026 ou plus récente)
+    from sdrmod.fond_carte import FondCarte
+except ImportError:                     # application plus ancienne : fond radar seul
+    FondCarte = None
 
 FREQUENCE = 1_090_000_000
 TAUX_MINI = 2_400_000
@@ -395,19 +403,38 @@ class CarteRadar(QWidget):
         self._glisse = None
         self._cotes = [self._decoder(l) for l in CARTE["cotes"]]
         self._frontieres = [self._decoder(l) for l in CARTE["frontieres"]]
+        self.fond = FondCarte(self) if FondCarte is not None else None   # liste des fonds, tuiles
 
     @staticmethod
     def _decoder(l):
         v = np.cumsum(np.array(l, dtype=np.float64).reshape(-1, 2), axis=0) / 100   # colonnes lon, lat
         return v, (v[:, 1].min(), v[:, 1].max(), v[:, 0].min(), v[:, 0].max())
 
+    # Projection de Mercator (celle des tuiles) : S = largeur du monde en pixels ; km_px = échelle au centre.
+    @property
+    def km_px(self) -> float:
+        return 40075.016686 * math.cos(math.radians(self.lat0)) / self.S
+
+    @km_px.setter
+    def km_px(self, v: float) -> None:
+        self.S = 40075.016686 * math.cos(math.radians(self.lat0)) / v
+
+    def _km_min(self, defaut: float) -> float:
+        return self.fond.km_px_min(defaut) if self.fond is not None else defaut
+
+    @staticmethod
+    def _my(lat):
+        p = np.radians(np.clip(lat, -85.05, 85.05))
+        return (1 - np.log(np.tan(p) + 1 / np.cos(p)) / np.pi) / 2
+
     def vers_ecran(self, lat, lon):
-        return QPointF(self.width() / 2 + (lon - self.lon0) * math.cos(math.radians(self.lat0)) * self.KM_DEG / self.km_px,
-                       self.height() / 2 - (lat - self.lat0) * self.KM_DEG / self.km_px)
+        return QPointF(self.width() / 2 + (lon - self.lon0) / 360 * self.S,
+                       self.height() / 2 + float(self._my(lat) - self._my(self.lat0)) * self.S)
 
     def vers_geo(self, x, y):
-        lat = self.lat0 - (y - self.height() / 2) * self.km_px / self.KM_DEG
-        return lat, self.lon0 + (x - self.width() / 2) * self.km_px / (self.KM_DEG * math.cos(math.radians(self.lat0)))
+        yy = float(self._my(self.lat0)) + (y - self.height() / 2) / self.S
+        lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * yy))))
+        return lat, self.lon0 + (x - self.width() / 2) / self.S * 360
 
     def centrer(self):
         pos = [a for a in self.avions if "lat" in a]
@@ -419,14 +446,14 @@ class CarteRadar(QWidget):
         rayon = 250.0
         for a in pos:
             rayon = max(rayon, distance_km(self.lat0, self.lon0, a["lat"], a["lon"]) * 1.15)
-        self.km_px = max(0.05, min(50.0, 2 * rayon / max(1, min(self.width(), self.height()))))
+        self.km_px = max(self._km_min(0.05), min(50.0, 2 * rayon / max(1, min(self.width(), self.height()))))
         self.update()
 
     # interactions
     def wheelEvent(self, e):
         x, y = e.position().x(), e.position().y()
         lat, lon = self.vers_geo(x, y)
-        self.km_px = max(0.05, min(50.0, self.km_px * (1 / 1.2 if e.angleDelta().y() > 0 else 1.2)))
+        self.km_px = max(self._km_min(0.05), min(50.0, self.km_px * (1 / 1.2 if e.angleDelta().y() > 0 else 1.2)))
         q = self.vers_ecran(lat, lon)
         self.lat0, self.lon0 = self.vers_geo(self.width() / 2 + q.x() - x, self.height() / 2 + q.y() - y)
         self.update()
@@ -443,6 +470,7 @@ class CarteRadar(QWidget):
             self._glisse[2] = True
         if self._glisse[2]:
             self.lat0, self.lon0 = self.vers_geo(self.width() / 2 - dx, self.height() / 2 - dy)
+            self.lat0 = max(-80.0, min(80.0, self.lat0))
             self._glisse[:2] = [x, y]
             self.update()
 
@@ -471,26 +499,30 @@ class CarteRadar(QWidget):
         g.setRenderHint(QPainter.RenderHint.Antialiasing)
         W, H = self.width(), self.height()
         g.fillRect(self.rect(), QColor("#040912"))
+        tuiles = self.fond is not None and self.fond.dessiner(g, W, H, self.lat0, self.lon0, self.S)
         mono = QFont("monospace")
         mono.setPixelSize(11)
         g.setFont(mono)
 
         ref = self.station or (self.lat0, self.lon0)
         c = self.vers_ecran(*ref)
-        pas = next((p for p in (5, 10, 25, 50, 100, 200, 500) if p / self.km_px > 70), 500)
-        g.setPen(QPen(QColor(57, 255, 159, 40), 1))
+        pas = next((p for p in (0.1, 0.2, 0.5, 1, 2, 5, 10, 25, 50, 100, 200, 500) if p / self.km_px > 70), 500)
+        clair = tuiles and self.fond.fond.get("clair")       # plan clair : cercles en bleu foncé
+        g.setPen(QPen(QColor(0, 70, 110, 130) if clair else QColor(57, 255, 159, 40), 1))
         for i in range(1, 13):
             r = i * pas / self.km_px
             g.drawEllipse(c, r, r)
-        g.setPen(QColor(57, 255, 159, 140))
+        g.setPen(QColor(0, 50, 90, 235) if clair else QColor(57, 255, 159, 140))
         for i in range(1, 13):
-            g.drawText(QPointF(c.x() + 4, c.y() - i * pas / self.km_px - 3), f"{i * pas} km")
+            g.drawText(QPointF(c.x() + 4, c.y() - i * pas / self.km_px - 3), f"{i * pas:g} km".replace(".", ","))
         g.setPen(QPen(QColor(57, 255, 159, 20), 1))
         g.drawLine(QPointF(c.x(), 0), QPointF(c.x(), H))
         g.drawLine(QPointF(0, c.y()), QPointF(W, c.y()))
 
         for lignes, couleur, tirets in ((self._cotes, QColor(0, 229, 255, 140), False),
                                         (self._frontieres, QColor(0, 229, 255, 72), True)):
+            if tuiles:                      # les tuiles ont déjà leurs côtes et frontières
+                break
             stylo = QPen(couleur, 1.2 if not tirets else 1)
             if tirets:
                 stylo.setDashPattern([4, 4])
@@ -498,13 +530,12 @@ class CarteRadar(QWidget):
             # seules les lignes visibles sont tracées, transformées d'un coup avec numpy
             lat_h, lon_g = self.vers_geo(0, 0)
             lat_b, lon_d = self.vers_geo(W, H)
-            kx = math.cos(math.radians(self.lat0)) * self.KM_DEG / self.km_px
-            ky = self.KM_DEG / self.km_px
+            my0 = float(self._my(self.lat0))
             for v, (a, b, c_, d) in lignes:
                 if b < lat_b or a > lat_h or d < lon_g or c_ > lon_d:
                     continue
-                xs = W / 2 + (v[:, 0] - self.lon0) * kx
-                ys = H / 2 - (v[:, 1] - self.lat0) * ky
+                xs = W / 2 + (v[:, 0] - self.lon0) / 360 * self.S
+                ys = H / 2 + (self._my(v[:, 1]) - my0) * self.S
                 g.drawPolyline(QPolygonF([QPointF(x, y) for x, y in zip(xs.tolist(), ys.tolist())]))
 
         if self.station:

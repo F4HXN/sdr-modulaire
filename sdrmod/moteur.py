@@ -80,9 +80,18 @@ class Moteur(QObject):
         if self.source_audio:
             self.taux = TAUX_AUDIO
         source.ouvrir(self.taux, self.centre + self.convertisseur)
-        if initialiser:
-            initialiser(source)
-        self._construire_chaine(mode, largeur)
+        try:
+            if initialiser:
+                initialiser(source)
+            self._construire_chaine(mode, largeur)
+        except Exception:
+            # Avant _actif, arreter() ne ferme pas la liaison déjà ouverte.
+            try:
+                source.fermer()
+            except Exception:
+                log.exception("Fermeture après échec du démarrage")
+            self.source = None
+            raise
         self._vider(self._commandes)
         self._vider(self._file_iq)
         self._actif = True
@@ -144,11 +153,14 @@ class Moteur(QObject):
             pass
 
     def _construire_chaine(self, mode: str, largeur: float) -> None:
+        # Le mode et la largeur du démarrage remplacent les demandes en attente.
+        self._mode_demande = None
+        self._largeur_demandee = None
         if self.source_audio:
             self.n_bloc = taille_bloc(TAUX_AUDIO, 1)
             self._moy_spectre = None
             self._fenetre = None
-            self._installer_demod(mode, largeur)
+            self.demod = None  # le récepteur fournit déjà le son démodulé
             return
         d1, d2 = plan_decimation(self.taux, TAUX_AUDIO)
         self.d1, self.d2 = d1, d2
@@ -188,6 +200,8 @@ class Moteur(QObject):
                 pass
             try:
                 x = src.lire(self.n_bloc)
+                if x is None:  # pilotage seul, sans flux audio
+                    continue
             except Exception as exc:
                 log.exception("Lecture source")
                 self.erreur.emit(f"Lecture impossible : {exc}")
@@ -216,6 +230,8 @@ class Moteur(QObject):
 
     def traiter_bloc(self, x: np.ndarray) -> np.ndarray:
         """Traite un bloc IQ et retourne l'audio produit (public pour les tests)."""
+        if self.source_audio:
+            return self._traiter_audio(x)
         if self._mode_demande:
             mode, largeur = self._mode_demande
             self._mode_demande = None
@@ -224,8 +240,6 @@ class Moteur(QObject):
             self.demod.regler_largeur(self._largeur_demandee)
             self._largeur_demandee = None
         demod = self.demod
-        if self.source_audio:
-            return self._traiter_audio(x)
 
         ecretes = int(np.count_nonzero((np.abs(x.real) >= 0.99) | (np.abs(x.imag) >= 0.99)))
         for c in (self.compte_sat, self.mesure_sat):

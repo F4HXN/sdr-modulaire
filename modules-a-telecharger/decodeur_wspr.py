@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import time
 import wave
+from collections import deque
 from pathlib import Path
 from queue import Empty, Full, Queue
 from tempfile import TemporaryDirectory
@@ -29,8 +30,8 @@ from threading import Event, Thread
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem,
+from PySide6.QtWidgets import (QComboBox, QDockWidget, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QProgressBar, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 from scipy.signal import resample_poly
 
@@ -38,6 +39,7 @@ from sdrmod.modules import Module
 
 TAUX_WSPRD = 12_000
 CYCLE = 120                 # s : un cycle WSPR, commencé à chaque minute paire UTC
+MANQUE = 12                 # s de son manquantes admises dans un cycle
 ENREGISTRE = 114            # s enregistrées dans le cycle (émission de 110,6 s à partir de la seconde 1)
 # Fréquences d'accord WSPR en USB (Hz), table par défaut de WSJT-X.
 BANDES = [
@@ -52,6 +54,10 @@ MASQUABLES = [4, 2, 7, 3, 8]
 # Ligne de wsprd : « 1348  -5 -0.4  18.106125 -1  EB1A IN53 27 » ; locator absent pour
 # les indicatifs composés (« PJ4/K1ABC 33 »), entre chevrons pour un indicatif haché.
 LIGNE = re.compile(r"^(\d{4})\s+(-?\d+)\s+(-?[\d.]+)\s+([\d.]+)\s+(-?\d+)\s+(.+?)\s*$")
+
+
+BARRE = ("QProgressBar {{ background: #081936; color: #ffffff; border: 1px solid #35557f; border-radius: 5px; "
+         "font-weight: bold; text-align: center; }} QProgressBar::chunk {{ background: {}; border-radius: 4px; }}")
 
 
 class Souple(QWidget):
@@ -127,13 +133,14 @@ def decoder(executable: str, dossier: Path, donnees: Path, signal, taux: int, ut
     diviseur = math.gcd(taux, TAUX_WSPRD)
     audio = resample_poly(signal, TAUX_WSPRD // diviseur, taux // diviseur)
     crete = float(np.max(np.abs(audio))) if len(audio) else 0.0
-    if crete > 0:
-        audio = audio * (0.5 / crete)          # wsprd travaille en 16 bits : niveau ramené sans saturer
+    if crete < 1e-5:
+        return []                              # entrée muette
+    audio = audio * (0.5 / crete)              # wsprd travaille en 16 bits : niveau ramené sans saturer
     pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2")
     with wave.open(str(fichier), "wb") as wav:
         wav.setparams((1, 2, TAUX_WSPRD, 0, "NONE", "not compressed"))
         wav.writeframes(pcm.tobytes())
-    commande = [executable, "-a", str(donnees), "-f", f"{accord / 1e6:.6f}"]
+    commande = [executable, "-a", str(donnees), "-C", "500", "-o", "4", "-f", f"{accord / 1e6:.6f}"]
     if profond:
         commande.append("-d")
     try:
@@ -154,6 +161,7 @@ def decoder(executable: str, dossier: Path, donnees: Path, signal, taux: int, ut
 
 
 class DecodeurWSPR(Module):
+    mode_conseille = "USB"     # pris à l'ouverture si le récepteur est dans un mode numérique (comme SDR Web)
     nom = "Décodeur WSPR"
     description = ("Décode les balises WSPR reçues en USB avec wsprd (WSJT-X), cycle de 2 min aux minutes "
                    "paires : indicatif, locator, puissance, signal/bruit, distance. Horloge UTC synchronisée requise.")
@@ -162,13 +170,16 @@ class DecodeurWSPR(Module):
         self.executable = shutil.which("wsprd")
         self.donnees = self.ctx.dossier_donnees("decodeur_wspr")
         self.locator = self._lire_locator()
-        self.profond = False
+        self.profond = True
         self.reglage = (self.ctx.frequence(), self.ctx.mode(), 0)
         self.tampon = None
         self.fin_audio = None
+        self.retards = deque(maxlen=100)     # ~5 s de blocs
+        self.numero = self.recus = 0
         self.flux = None
         self.dernier_audio = 0
         self.bilan = None
+        self.decode = False              # wsprd au travail
         self.travaux = Queue(maxsize=1)
         self.resultats = Queue(maxsize=4)
         self.fin = Event()
@@ -201,15 +212,31 @@ class DecodeurWSPR(Module):
         self._recevoir(audio, taux, time.time_ns())
 
     def _recevoir(self, audio, taux: int, maintenant: int) -> None:
-        """Range l'audio dans le cycle UTC en cours ; à la seconde 114, le cycle part au décodage."""
+        """Range l'audio dans le cycle UTC en cours ; à la seconde 114, le cycle part au décodage.
+
+        Les échantillons sont comptés, pas datés un à un : du son en retard (réseau, Wi-Fi) reste à sa place.
+        Seul un écart qui dure est un vrai trou : il est laissé en silence et le cycle continue.
+        Un cycle est décodé s'il y manque au plus MANQUE secondes."""
         reglage = self.reglage
         if reglage[1] != "USB" or not len(audio):
             return
         cycle, utile = taux * CYCLE, taux * ENREGISTRE
         arrivee = maintenant * taux // 1_000_000_000 - len(audio)
-        flux = (reglage, taux)
-        if self.flux != flux or self.fin_audio is None or abs(arrivee - self.fin_audio) > taux / 2:
-            self.flux, self.fin_audio, self.tampon = flux, arrivee, None
+        if self.flux != (reglage, taux) or self.fin_audio is None:
+            self.flux, self.fin_audio, self.tampon = (reglage, taux), arrivee, None
+            self.retards.clear()
+        else:
+            retard = arrivee - self.fin_audio
+            self.retards.append(retard)
+            if maintenant - self.dernier_audio > 10_000_000_000 or retard < -taux / 2:
+                recalage = retard                 # réception relancée, ou première heure prise sur un son en retard
+            elif len(self.retards) == self.retards.maxlen and min(self.retards) > taux / 2:
+                recalage = min(self.retards)      # le retard ne se rattrape pas : du son a été perdu
+            else:
+                recalage = 0
+            if recalage:
+                self.fin_audio += recalage
+                self.retards.clear()
         debut = self.fin_audio
         self.fin_audio = debut + len(audio)
         self.dernier_audio = maintenant
@@ -217,22 +244,37 @@ class DecodeurWSPR(Module):
         while i < len(audio):
             instant = debut + i
             pos = instant % cycle
+            if self.tampon is not None and instant // cycle != self.numero:
+                self._clore()                     # un trou a sauté la fin du cycle
             if pos >= utile:                      # fin du cycle (114 → 120 s) : rien à garder
+                self._clore()
                 i += min(len(audio) - i, cycle - pos)
                 continue
+            if self.tampon is None:
+                self.numero, self.recus = instant // cycle, 0
+                self.tampon = np.zeros(utile, dtype=np.float32)
             n = min(len(audio) - i, utile - pos)
-            if pos == 0:
-                self.tampon = np.empty(utile, dtype=np.float32)
-            if self.tampon is not None:
-                self.tampon[pos:pos + n] = audio[i:i + n]
-                if pos + n == utile:
-                    utc = (instant - pos) / taux
-                    try:
-                        self.travaux.put_nowait((reglage, self.tampon, taux, utc))
-                    except Full:
-                        pass
-                    self.tampon = None
+            self.tampon[pos:pos + n] = audio[i:i + n]
+            self.recus += n
+            if pos + n == utile:
+                self._clore()
             i += n
+
+    def _clore(self) -> None:
+        """Cycle fini : au décodage s'il est assez complet."""
+        tampon, self.tampon = self.tampon, None
+        if tampon is None:
+            return
+        reglage, taux = self.flux
+        if self.recus >= (ENREGISTRE - MANQUE) * taux:
+            try:
+                self.travaux.put_nowait((reglage, tampon, taux, self.numero * CYCLE))
+            except Full:
+                pass
+
+    def _cycle_utile(self, pos: float) -> bool:
+        """Vrai si le cycle en cours sera décodé (pas pris en route)."""
+        return self.tampon is not None and self.flux is not None and pos - self.recus / self.flux[1] <= MANQUE
 
     # ------------------------------------------------------------ décodage (fil à part)
     def _travail(self) -> None:
@@ -245,12 +287,15 @@ class DecodeurWSPR(Module):
                 if reglage != self.reglage:
                     continue
                 heure = time.strftime("%H:%M", time.gmtime(utc))
+                self.decode = True
                 try:
                     stations = decoder(self.executable, Path(dossier), self.donnees, signal, taux, utc,
                                        reglage[0], self.profond)
                     bilan = f"Cycle de {heure} UTC : {len(stations)} station{'s' if len(stations) > 1 else ''}"
                 except (OSError, subprocess.SubprocessError) as erreur:
                     stations, bilan = [], f"Erreur wsprd : {erreur}"
+                finally:
+                    self.decode = False
                 for d in stations:
                     d["date"] = time.strftime("%Y-%m-%d", time.gmtime(utc))
                     d["km"] = distance_km(self.locator, d["locator"])
@@ -289,7 +334,7 @@ class DecodeurWSPR(Module):
         self.lignes = QVBoxLayout()
         self.lignes.setSpacing(4)
         self.repartition: list[int] = []
-        self.dialogue_ouvert = False
+        self.agrandi = False
         self.bande = QComboBox()
         self.bande.setAccessibleName("Bande")
         self.bande.setToolTip("Accorde le récepteur en USB sur la fréquence d'accord WSPR de la bande")
@@ -308,18 +353,24 @@ class DecodeurWSPR(Module):
         self.c_profond = QComboBox()
         self.c_profond.addItems(["Normal", "Profond"])
         self.c_profond.setToolTip("Profond : wsprd -d, quelques stations faibles de plus, décodage plus long")
+        self.c_profond.setCurrentIndex(1 if self.profond else 0)
         self.c_profond.currentIndexChanged.connect(lambda i: setattr(self, "profond", i == 1))
         effacer = QPushButton("Effacer")
         effacer.clicked.connect(lambda: self.table.setRowCount(0))
         dossier = QPushButton("Journal")
         dossier.setToolTip(f"Ouvrir le dossier du journal CSV ({self.donnees})")
         dossier.clicked.connect(lambda: subprocess.Popen(["xdg-open", str(self.donnees)]))
-        self.ouvrir = QPushButton("Agrandir")
-        self.ouvrir.clicked.connect(self.agrandir)
-        self.reduire = QPushButton("Réduire")
-        self.commandes = [self.bande, self.l_locator, self.c_profond, effacer, dossier, self.ouvrir, self.reduire]
+        self.commandes = [self.bande, self.l_locator, self.c_profond, effacer, dossier]
         layout.addLayout(self.lignes)
         self._repartir(1_000_000)
+
+        self.cycle = QProgressBar()              # avancement du cycle de 2 min, à l'heure UTC
+        self.cycle.setRange(0, CYCLE * 4)        # quart de seconde, comme la minuterie
+        self.cycle.setFixedHeight(24)
+        self.cycle.setToolTip("Cycle WSPR de 2 minutes, commencé à chaque minute paire UTC.\n"
+                              "Vert : cycle enregistré · ambre : décodage · bleu : attente du prochain cycle")
+        self.couleur_cycle = ""
+        layout.addWidget(self.cycle)
 
         self.table = QTableWidget(0, len(COLONNES))
         self.table.setHorizontalHeaderLabels(COLONNES)
@@ -338,13 +389,6 @@ class DecodeurWSPR(Module):
         self.etat.setWordWrap(True)
         layout.addWidget(self.etat)
 
-        self.dialogue = QDialog(panneau, Qt.WindowType.Window)
-        self.dialogue.setWindowTitle("Décodeur WSPR — SDR Modulaire")
-        self.dialogue.resize(900, 480)
-        self.dialogue.setMinimumSize(240, 200)
-        self.disposition_dialogue = QVBoxLayout(self.dialogue)
-        self.dialogue.finished.connect(self._ranger)
-        self.reduire.clicked.connect(self.dialogue.close)
         self.minuterie = QTimer(panneau, interval=250, timeout=self._rafraichir)
         self.minuterie.start()
         self._rafraichir()
@@ -353,8 +397,7 @@ class DecodeurWSPR(Module):
     # ------------------------------------------------------- responsive
     def _repartir(self, largeur: int) -> None:
         """Commandes sur autant de lignes qu'il faut pour tenir dans la largeur."""
-        cache = self.ouvrir if self.dialogue_ouvert else self.reduire
-        visibles = [w for w in self.commandes if w is not cache]
+        visibles = self.commandes
         espace = self.lignes.spacing()
         repartition, ligne, occupe = [], 0, 0
         for w in visibles:
@@ -366,7 +409,6 @@ class DecodeurWSPR(Module):
             occupe += (espace if occupe else 0) + l
         repartition.append(ligne)
         repartition = [sum(repartition[:i + 1]) for i in range(len(repartition))]
-        repartition.append(self.dialogue_ouvert)
         if repartition == self.repartition:
             return
         self.repartition = repartition
@@ -376,25 +418,24 @@ class DecodeurWSPR(Module):
                 ancienne.takeAt(0)
             ancienne.deleteLater()
         debut = 0
-        for fin in repartition[:-1]:
+        for fin in repartition:
             h = QHBoxLayout()
             h.setSpacing(espace)
             for w in visibles[debut:fin]:
                 h.addWidget(w)
             self.lignes.addLayout(h)
             debut = fin
-        cache.setParent(self.contenu)     # le bouton caché reste rattaché au conteneur
-        cache.hide()
 
     def _adapter(self) -> None:
         """Largeur disponible → commandes réparties, colonnes secondaires masquées si besoin."""
         if not hasattr(self, "table"):
             return
         self._repartir(self.contenu.width())
-        if self.dialogue_ouvert:            # fenêtre des résultats : texte à la mesure de la fenêtre
-            taille = max(10, min(18, round(self.dialogue.width() / 60)))
-            if self.table.font().pointSize() != taille:
-                self.table.setFont(QFont("DejaVu Sans Mono", taille))
+        # module agrandi par l'icône de sa barre de titre : texte à la mesure de la fenêtre
+        self.agrandi = isinstance(self.contenu.window(), QDockWidget)
+        taille = max(10, min(18, round(self.contenu.width() / 60))) if self.agrandi else 9
+        if self.table.font().pointSize() != taille:
+            self.table.setFont(QFont("DejaVu Sans Mono", taille))
         entete = self.table.horizontalHeader()
         largeurs = [max(entete.sectionSizeHint(c), self.table.sizeHintForColumn(c), entete.minimumSectionSize()) + 6
                     for c in range(len(COLONNES))]
@@ -419,34 +460,19 @@ class DecodeurWSPR(Module):
         if self.bande.currentIndex() != i:
             self.bande.setCurrentIndex(i)
 
+    def _en_marche(self) -> bool:
+        en_marche = getattr(self.ctx, "en_marche", None)     # absent d'une appli plus ancienne
+        return en_marche() if en_marche else True
+
     def _accorder(self, index: int) -> None:
         nom = self.bande.itemData(index)
         f = next((f for n, f in BANDES if n == nom), None)
         if f is not None:
+            if not self._en_marche():        # d'abord la source : à son départ, une radio impose sa fréquence
+                self.ctx.demarrer_reception()
             self.ctx.regler_mode("USB")
             self.ctx.regler_frequence(f)
             self._suivre_vfo()
-
-    def agrandir(self) -> None:
-        self.disposition.removeWidget(self.contenu)
-        self.disposition_dialogue.addWidget(self.contenu)
-        self.ouvrir.hide()
-        self.dialogue_ouvert = True
-        self._repartir(1_000_000)
-        self.reduire.show()
-        self.dialogue.show()
-        self.contenu.show()
-        self.reduire.setFocus()
-
-    def _ranger(self) -> None:
-        self.disposition_dialogue.removeWidget(self.contenu)
-        self.disposition.addWidget(self.contenu)
-        self.contenu.show()
-        self.table.setFont(QFont("DejaVu Sans Mono", 9))
-        self.dialogue_ouvert = False
-        self._repartir(1_000_000)
-        self.ouvrir.show()
-        self._adapter()
 
     def _ajouter(self, stations: list[dict]) -> None:
         """Stations du cycle en haut du tableau (les plus récentes d'abord), 500 lignes au plus."""
@@ -464,8 +490,27 @@ class DecodeurWSPR(Module):
             self.table.removeRow(self.table.rowCount() - 1)
         self._adapter()
 
+    def _montrer_cycle(self, maintenant: float) -> None:
+        pos = maintenant % CYCLE
+        ecoute = time.time_ns() - self.dernier_audio < 3_000_000_000
+        if not ecoute and not self.decode:       # rien n'est reçu : la barre ne fait pas semblant
+            couleur, texte, pos = "#4a5564", "Pas de réception", 0
+        elif self._cycle_utile(pos) and self.reglage[1] == "USB":
+            couleur, texte = "#2e7d32", f"Réception · {pos:.0f} / {CYCLE} s"
+        elif self.decode or self.travaux.qsize():
+            couleur, texte = "#a86400", "Décodage…"
+        else:
+            couleur, texte = "#1f4fa8", f"Prochain cycle dans {CYCLE - pos:.0f} s"
+        if couleur != self.couleur_cycle:
+            self.couleur_cycle = couleur
+            self.cycle.setStyleSheet(BARRE.format(couleur))
+        self.cycle.setFormat(texte)
+        self.cycle.setValue(int(pos * 4))
+
     def _rafraichir(self) -> None:
         self._suivre_vfo()
+        if self.agrandi != isinstance(self.contenu.window(), QDockWidget):
+            self._adapter()
         while True:
             try:
                 reglage, stations, bilan = self.resultats.get_nowait()
@@ -476,21 +521,26 @@ class DecodeurWSPR(Module):
                 if stations:
                     self._ajouter(stations)
         maintenant = time.time()
+        self._montrer_cycle(maintenant)
         reste = CYCLE - maintenant % CYCLE
         if not self.executable:
             statut = "wsprd introuvable. Installez WSJT-X (sudo apt install wsjtx)."
         elif self.reglage[1] != "USB":
-            statut = "Choisissez une bande : le récepteur passe en USB sur la fréquence d'accord WSPR."
-        elif time.time_ns() - self.dernier_audio > 1_000_000_000:
-            statut = "En attente du signal audio."
+            statut = "Choisissez une bande : la réception démarre en USB sur la fréquence WSPR."
+        elif not self._en_marche():
+            statut = "Réception arrêtée : choisissez une bande, ou cliquez sur Démarrer en haut à gauche."
+        elif time.time_ns() - self.dernier_audio > 3_000_000_000:
+            statut = "Aucun son reçu de la source."
+        elif bande_de(self.reglage[0]) is None:
+            statut = "Le récepteur n'est pas sur une fréquence WSPR : choisissez une bande."
         else:
-            if self.tampon is not None:
-                pos = maintenant % CYCLE
+            pos = maintenant % CYCLE
+            if self._cycle_utile(pos):
                 cycle = f"Enregistrement du cycle : {min(pos, ENREGISTRE):.0f} / {ENREGISTRE} s"
             elif self.bilan and self.bilan[0] == self.reglage:
                 cycle = f"Prochain cycle dans {reste:.0f} s"
             else:
-                cycle = f"Premier cycle complet dans {reste:.0f} s (minute paire UTC)"
+                cycle = f"Cycle pris en route : le prochain commence dans {reste:.0f} s (minute paire UTC)"
             dernier = self.bilan[1] if self.bilan and self.bilan[0] == self.reglage else ""
             statut = f"{cycle}{' · ' + dernier if dernier else ''}"
         if self.etat.text() != statut:
@@ -500,4 +550,3 @@ class DecodeurWSPR(Module):
         self.fin.set()
         if hasattr(self, "minuterie"):
             self.minuterie.stop()
-            self.dialogue.close()

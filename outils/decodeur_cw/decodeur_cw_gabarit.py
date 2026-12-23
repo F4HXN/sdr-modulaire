@@ -9,22 +9,26 @@ Code d'entraînement : outils/decodeur_cw/ dans le dépôt.
 
 Utilisation : mode CW (ou USB/LSB), squelch ouvert, se caler sur la station. Le texte
 apparaît avec environ 4,5 s de retard (le réseau lit des fenêtres de 6 s).
+Second moteur au choix, s'il est installé (outils/deepcw/installer.sh) : DeepCW, d'e04, licence MIT
+(https://github.com/e04/deepcw-engine), un réseau plus gros exécuté par onnxruntime.
 Généré par outils/decodeur_cw/exporter_module.py — ne pas modifier les poids à la main.
 """
 
 import base64
+import importlib.util
 import io
-import json
 import queue
+import sys
 import threading
 import time
 import zlib
 from collections import deque
+from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QByteArray, Qt, QTimer
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QFont, QGuiApplication, QTextCursor
-from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
                                QSizePolicy, QVBoxLayout, QWidget)
 from scipy import signal
 
@@ -151,76 +155,161 @@ def estimer_dit(puissance_tonalite):
     return float(np.median(points))
 
 
-# ======================================================================= fenêtre agrandie
-class FenetreCW(QWidget):
-    """Texte décodé en grand, dans une fenêtre à part : déplaçable et redimensionnable comme toute
-    fenêtre ; sa taille et sa place sont retenues (fenetre.json dans le dossier du module)."""
+# ======================================================================= DeepCW
+DOSSIER_DEEPCW = Path.home() / ".config" / "sdr-modulaire" / "lib" / "deepcw"
 
-    def __init__(self, module: "DecodeurCW") -> None:
-        super().__init__(None, Qt.WindowType.Window)
-        self.module = module
-        self.setWindowTitle("Décodeur CW — SDR Modulaire")
-        self.resize(900, 420)
-        lay = QVBoxLayout(self)
-        self.zone = QPlainTextEdit()
-        self.zone.setReadOnly(True)
-        self.zone.setMaximumBlockCount(2000)
-        self.taille = 22
-        self.zone.setFont(QFont("DejaVu Sans Mono", self.taille))
-        lay.addWidget(self.zone, 1)
-        self.etat = QLabel("—")
-        lay.addWidget(self.etat)
-        ligne = QHBoxLayout()
-        moins, plus = QPushButton("A−"), QPushButton("A+")
-        moins.setToolTip("Texte plus petit")
-        plus.setToolTip("Texte plus grand")
-        moins.clicked.connect(lambda: self._police(-2))
-        plus.clicked.connect(lambda: self._police(+2))
-        b_eff = QPushButton("Effacer")
-        b_eff.clicked.connect(module.effacer)
-        b_cop = QPushButton("Copier")
-        b_cop.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.zone.toPlainText()))
-        reduire = QPushButton("Réduire")
-        reduire.setToolTip("Fermer la fenêtre : le texte reste dans le panneau du module")
-        reduire.clicked.connect(self.close)
-        for b in (moins, plus, b_eff, b_cop):
-            ligne.addWidget(b)
-        ligne.addStretch(1)
-        ligne.addWidget(reduire)
-        lay.addLayout(ligne)
-        self._relire()
 
-    def _fichier(self):
-        return self.module.ctx.dossier_donnees("decodeur_cw") / "fenetre.json"
+def deepcw_installe() -> bool:
+    return (importlib.util.find_spec("onnxruntime") is not None
+            and all((DOSSIER_DEEPCW / f).is_file() for f in ("engine.py", "model.onnx", "model.onnx.json")))
 
-    def _relire(self) -> None:
+
+class MoteurDeepCW:
+    """DeepCW dans son propre fil : une inférence par seconde sur 12 s d'audio au plus, 2 cœurs au maximum.
+    La station la plus forte entre 300 et 1400 Hz est isolée (±100 Hz) et ramenée à 600 Hz."""
+
+    TAUX = 3200
+    PAS_S = 1.0
+    ECART_NOTE = 60.0         # Hz : au-delà, deux fois de suite, c'est une autre station
+
+    def __init__(self, texte: deque) -> None:
+        self.texte = texte
+        self.erreur = ""
+        self.pret = False
+        self.note = None
+        self.silence = False
+        self._taux = 0
+        self._file: queue.Queue = queue.Queue(maxsize=200)
+        self._fin = threading.Event()
+        self._perte = threading.Event()
+        self._fil = threading.Thread(target=self._boucle, name="deepcw", daemon=True)
+        self._fil.start()
+
+    # fil DSP : filtre et décimation seulement
+    def recevoir(self, audio: np.ndarray, taux: int) -> None:
+        if self.erreur:
+            return
+        if taux != self._taux:
+            if taux % self.TAUX:
+                self.erreur = f"audio à {taux} Hz non pris en charge"
+                return
+            self._taux, self._reste = taux, 0
+            self._sos = signal.butter(8, 1450, fs=taux, output="sos")
+            self._zi = np.zeros((self._sos.shape[0], 2))
+        f = taux // self.TAUX
+        y, self._zi = signal.sosfilt(self._sos, audio, zi=self._zi)
+        bloc = y[self._reste::f].astype(np.float32)
+        self._reste = (self._reste - len(audio)) % f
         try:
-            g = json.loads(self._fichier().read_text(encoding="utf-8"))
-            self.restoreGeometry(QByteArray.fromBase64(g["geometrie"].encode()))
-            self._police(g.get("taille", self.taille) - self.taille)
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+            self._file.put_nowait(bloc)
+        except queue.Full:
+            self._perte.set()           # trou dans le son : on repart de zéro plutôt que de recoller
 
-    def _police(self, delta: int) -> None:
-        self.taille = max(10, min(60, self.taille + delta))
-        self.zone.setFont(QFont("DejaVu Sans Mono", self.taille))
+    def arreter(self) -> None:
+        self._fin.set()
+        self._fil.join(timeout=3)
 
-    def ajouter(self, morceau: str) -> None:
-        self.zone.moveCursor(QTextCursor.End)
-        self.zone.insertPlainText(morceau)
-        self.zone.moveCursor(QTextCursor.End)
+    @staticmethod
+    def _charger():
+        nom = "sdrmod_deepcw_engine"
+        if nom not in sys.modules:
+            spec = importlib.util.spec_from_file_location(nom, DOSSIER_DEEPCW / "engine.py")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[nom] = module           # dataclasses consulte sys.modules pendant le chargement
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(nom, None)
+                raise
+        return sys.modules[nom]
 
-    def closeEvent(self, evenement) -> None:
+    def _nouveau(self, moteur, meta, session):
+        d = moteur.Decoder.__new__(moteur.Decoder)      # une seule session ONNX, gardée d'une station à l'autre
+        d.metadata, d.session, d.transcript = meta, session, ""
+        d.stitcher = moteur.PosteriorStitcher(meta)
+        return d
+
+    def _chercher_note(self, audio: np.ndarray):
+        """(note la plus forte en Hz, vrai si elle sort du bruit) sur les 6 dernières secondes."""
+        x = audio[-6 * self.TAUX:]
+        trames = np.lib.stride_tricks.sliding_window_view(x, 256)[::64] * np.hanning(256)
+        p = np.mean(np.abs(np.fft.rfft(trames, axis=1)) ** 2, axis=0)
+        f = np.fft.rfftfreq(256, 1 / self.TAUX)
+        bande = np.flatnonzero((f >= 300) & (f <= 1400))
+        i = bande[int(np.argmax(p[bande]))]
+        note = float(np.sum(f[i - 1:i + 2] * p[i - 1:i + 2]) / (np.sum(p[i - 1:i + 2]) + 1e-20))
+        return note, bool(p[i] > 4 * max(float(np.median(p[bande])), 1e-12))
+
+    def _isoler(self, audio: np.ndarray, note: float) -> np.ndarray:
+        n = len(audio)
+        f = np.fft.fftfreq(n, 1 / self.TAUX)
+        masque = np.clip((150 - np.abs(f - note)) / 50, 0, 1)        # fréquences positives : signal analytique
+        z = np.fft.ifft(2 * np.fft.fft(audio) * masque)
+        return (z * np.exp(2j * np.pi * (600 - note) * np.arange(n) / self.TAUX)).real.astype(np.float32)
+
+    def _boucle(self) -> None:
         try:
-            self._fichier().write_text(json.dumps({"geometrie": bytes(self.saveGeometry().toBase64()).decode(),
-                                                   "taille": self.taille}), encoding="utf-8")
-        except OSError:
-            pass
-        super().closeEvent(evenement)
+            moteur = self._charger()
+            meta = moteur.load_metadata(DOSSIER_DEEPCW / "model.onnx.json")
+            if int(meta["sample_rate"]) != self.TAUX:
+                raise ValueError("modèle inattendu")
+            opt = moteur.ort.SessionOptions()
+            opt.intra_op_num_threads, opt.inter_op_num_threads = 2, 1
+            session = moteur.ort.InferenceSession(str(DOSSIER_DEEPCW / "model.onnx"), sess_options=opt,
+                                                  providers=["CPUExecutionProvider"])
+            self.pret = True
+            dec, ailleurs = None, 0
+            while not self._fin.is_set():
+                if self._perte.is_set():
+                    self._perte.clear()
+                    dec = None
+                try:
+                    bloc = self._file.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if dec is None:
+                    dec = self._nouveau(moteur, meta, session)
+                    audio, note = np.zeros(0, np.float32), None
+                    suivant = 2 * self.TAUX
+                audio = np.concatenate((audio, bloc))
+                if len(audio) < suivant:
+                    continue
+                self.silence = not np.any(audio[-self.TAUX:])           # squelch fermé
+                vue, nette = self._chercher_note(audio)
+                if nette and note is None:
+                    note = vue
+                elif nette and abs(vue - note) > self.ECART_NOTE:
+                    ailleurs += 1
+                    if ailleurs >= 2:                   # autre station : on finit celle-ci et on repart
+                        ailleurs = 0
+                        self.texte.append(" ")
+                        dec, garde = self._nouveau(moteur, meta, session), 3 * self.TAUX
+                        audio, note = audio[-garde:], vue
+                else:
+                    ailleurs = 0
+                self.note = note if nette else None
+                utile = nette and note is not None
+                # sans note nette, on donne du silence : du bruit seul ressemble à des E et des T
+                x = self._isoler(audio, note) if utile else np.zeros_like(audio)
+                texte = dec.step(x, len(x))
+                dec.transcript = "x" if dec.transcript else ""          # seul témoin d'espacement utile
+                if texte:
+                    self.texte.append(texte)
+                suivant = len(audio) + int(self.PAS_S * self.TAUX)
+                s = dec.stitcher                        # audio et états restent bornés
+                decalage = s.context_start_frame
+                if decalage:
+                    enleve = decalage * s.hop_length
+                    audio, suivant = audio[enleve:], suivant - enleve
+                    for nom in ("row_base", "covered_end", "frozen_end", "committed_end"):
+                        setattr(s, nom, getattr(s, nom) - decalage)
+        except Exception as exc:
+            self.erreur = str(exc) or type(exc).__name__
 
 
 # ======================================================================= module
 class DecodeurCW(Module):
+    mode_conseille = "CW"     # pris à l'ouverture si le récepteur est dans un mode numérique (comme SDR Web)
     nom = "Décodeur CW"
     description = ("Décodage du Morse par réseau de neurones (CNN + GRU + CTC), robuste au bruit, "
                    "au QSB et à la manipulation manuelle. 10 à 42 WPM. Mode CW, squelch ouvert.")
@@ -244,12 +333,41 @@ class DecodeurCW(Module):
         self.contraste = None
         self.silence = False
         self.journal = None
-        self.fenetre = None
+        self.deepcw: MoteurDeepCW | None = None
         self._file: queue.Queue = queue.Queue(maxsize=3)
         self._actif = True
         self._fil = threading.Thread(target=self._boucle, name="decodeur-cw", daemon=True)
         self._fil.start()
+        try:
+            choix = self._fichier_moteur().read_text(encoding="utf-8").strip()
+        except (OSError, AttributeError):
+            choix = ""
+        if choix != "integre" and deepcw_installe():        # par défaut : le plus précis des deux
+            self.deepcw = MoteurDeepCW(self.texte)
         self.abonner("audio", self._sur_audio)
+
+    # ------------------------------------------------------------- choix du décodeur
+    def _fichier_moteur(self) -> Path:
+        return Path(self.ctx.dossier_donnees("decodeur_cw")) / "moteur.txt"
+
+    def choisir_moteur(self, nom: str) -> None:
+        """« integre » ou « deepcw » ; choix retenu."""
+        if nom == "deepcw" and not deepcw_installe():
+            nom = "integre"
+        if (nom == "deepcw") == (self.deepcw is not None):
+            return
+        ancien, self.deepcw = self.deepcw, None
+        if ancien is not None:
+            ancien.arreter()
+        self._tampon = np.zeros(0, dtype=np.float32)        # pas de texte en double au changement
+        self._echantillons_depuis, self._premiere = 0, True
+        self.tonalite = None
+        if nom == "deepcw":
+            self.deepcw = MoteurDeepCW(self.texte)
+        try:
+            self._fichier_moteur().write_text(nom + "\n", encoding="utf-8")
+        except OSError:
+            pass
 
     # ------------------------------------------------------------- thread DSP : rapide
     def _preparer_decimation(self, taux: int) -> None:
@@ -260,6 +378,10 @@ class DecodeurCW(Module):
         self._reste = 0
 
     def _sur_audio(self, audio: np.ndarray, taux: int) -> None:
+        moteur = self.deepcw
+        if moteur is not None:
+            moteur.recevoir(audio, taux)
+            return
         if taux != self._taux_entree:
             self._preparer_decimation(taux)
         y, self._zi = signal.sosfilt(self._sos, audio, zi=self._zi)
@@ -312,8 +434,8 @@ class DecodeurCW(Module):
 
     # ------------------------------------------------------------- interface
     def creer_widget(self) -> QWidget:
-        # Panneau compact dans la colonne des modules : 2 à 3 lignes de texte ; le texte en grand
-        # est dans la fenêtre « Agrandir ».
+        # Panneau compact dans la colonne des modules : 5 lignes de texte ; détaché par l'icône de sa
+        # barre de titre, le texte prend toute la fenêtre.
         w = QWidget()
         w.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         lay = QVBoxLayout(w)
@@ -325,13 +447,29 @@ class DecodeurCW(Module):
         self.zone.setMaximumBlockCount(2000)
         self.zone.setPlaceholderText("Mode CW, squelch ouvert, cale-toi sur une station…")
         ligne_h = self.zone.fontMetrics().lineSpacing()
-        self.zone.setMinimumHeight(2 * ligne_h + 12)
-        self.zone.setMaximumHeight(3 * ligne_h + 12)
+        self.zone.setMinimumHeight(5 * ligne_h + 12)
+        self.zone.setMaximumHeight(5 * ligne_h + 12)
         self.zone.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         lay.addWidget(self.zone)
         self.etat = QLabel("—")
         self.etat.setWordWrap(True)
         lay.addWidget(self.etat)
+        ligne = QHBoxLayout()
+        ligne.addWidget(QLabel("Décodeur"))
+        self.b_integre, self.b_deepcw = QPushButton("Intégré"), QPushButton("DeepCW")
+        self.b_integre.setToolTip("Réseau du module : léger, 10 à 42 WPM, retard d'environ 4,5 s")
+        present = deepcw_installe()
+        self.b_deepcw.setEnabled(present)
+        self.b_deepcw.setToolTip("DeepCW, d'e04 : réseau plus gros, retard de 3 à 5 s, plus de processeur" if present else
+                                 "Pas installé sur ce PC : lancer outils/deepcw/installer.sh du dépôt sdr-modulaire")
+        self.groupe_moteur = QButtonGroup(w)
+        for b, nom in ((self.b_integre, "integre"), (self.b_deepcw, "deepcw")):
+            b.setCheckable(True)
+            self.groupe_moteur.addButton(b)
+            b.clicked.connect(lambda _=False, n=nom: self.choisir_moteur(n))
+            ligne.addWidget(b, 1)
+        (self.b_deepcw if self.deepcw is not None else self.b_integre).setChecked(True)
+        lay.addLayout(ligne)
         ligne = QHBoxLayout()
         b_cw = QPushButton("Mode CW")
         b_cw.clicked.connect(lambda: self.ctx.regler_mode("CW"))
@@ -339,32 +477,18 @@ class DecodeurCW(Module):
         b_eff.clicked.connect(self.effacer)
         b_cop = QPushButton("Copier")
         b_cop.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.zone.toPlainText()))
-        b_agr = QPushButton("Agrandir")
-        b_agr.setToolTip("Ouvre le texte en grand dans une fenêtre déplaçable et redimensionnable")
-        b_agr.clicked.connect(self.agrandir)
         self.c_journal = QCheckBox("Journal")
         self.c_journal.setToolTip("Enregistre le texte décodé, horodaté, dans le dossier du module")
         self.c_journal.toggled.connect(self._basculer_journal)
-        for b in (b_cw, b_eff, b_cop, b_agr, self.c_journal):
+        for b in (b_cw, b_eff, b_cop, self.c_journal):
             ligne.addWidget(b)
         lay.addLayout(ligne)
         self.minuterie = QTimer(w, interval=250, timeout=self._rafraichir)
         self.minuterie.start()
         return w
 
-    def agrandir(self) -> None:
-        if self.fenetre is None:
-            self.fenetre = FenetreCW(self)
-            self.fenetre.zone.setPlainText(self.zone.toPlainText())
-            self.fenetre.zone.moveCursor(QTextCursor.End)
-        self.fenetre.show()
-        self.fenetre.raise_()
-        self.fenetre.activateWindow()
-
     def effacer(self) -> None:
         self.zone.clear()
-        if self.fenetre is not None:
-            self.fenetre.zone.clear()
 
     def _rafraichir(self) -> None:
         while self.texte:
@@ -376,13 +500,23 @@ class DecodeurCW(Module):
             morceau = morceau.replace("  ", " ")
             self.zone.insertPlainText(morceau)
             self.zone.moveCursor(QTextCursor.End)
-            if self.fenetre is not None:
-                self.fenetre.ajouter(morceau)
             if self.journal:
                 self.journal.write(morceau)
                 self.journal.flush()
         if self.ctx.mode() not in ("CW", "USB", "LSB"):
             self.etat.setText(f"Mode {self.ctx.mode()} : passe en CW pour décoder")
+        elif self.deepcw is not None:
+            d = self.deepcw
+            if d.erreur:
+                self.etat.setText(f"DeepCW indisponible : {d.erreur}. Choisis « Intégré ».")
+            elif not d.pret:
+                self.etat.setText("DeepCW : chargement…")
+            elif d.silence:
+                self.etat.setText("DeepCW · squelch fermé : ouvre-le pour décoder")
+            elif d.note is None:
+                self.etat.setText("DeepCW · en attente d'une station…")
+            else:
+                self.etat.setText(f"DeepCW · tonalité {d.note:.0f} Hz")
         elif self.silence:
             self.etat.setText("Squelch fermé : ouvre-le pour décoder")
         elif self.tonalite is None:
@@ -390,8 +524,6 @@ class DecodeurCW(Module):
         else:
             wpm = f"~{self.wpm:.0f} WPM" if self.wpm else "vitesse ?"
             self.etat.setText(f"Tonalité {self.tonalite:.0f} Hz · {wpm} · contraste {self.contraste:.0f} dB")
-        if self.fenetre is not None and self.fenetre.isVisible():
-            self.fenetre.etat.setText(self.etat.text())
 
     def _basculer_journal(self, actif: bool) -> None:
         if actif:
@@ -405,6 +537,9 @@ class DecodeurCW(Module):
 
     def arreter(self) -> None:
         self._actif = False
+        if self.deepcw is not None:
+            self.deepcw.arreter()
+            self.deepcw = None
         try:
             self._file.put_nowait(None)
         except queue.Full:
@@ -412,9 +547,6 @@ class DecodeurCW(Module):
         self._fil.join(timeout=2)
         if hasattr(self, "minuterie"):
             self.minuterie.stop()
-        if self.fenetre is not None:
-            self.fenetre.close()
-            self.fenetre = None
         if self.journal:
             self.journal.close()
             self.journal = None

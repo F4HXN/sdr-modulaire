@@ -17,7 +17,7 @@ import { FirComplexe, NCO, passeBas, LARGEURS, FFT, MODES } from "./dsp.js?v=202
 import { StereoRds } from "./fm-stereo.js?v=20261122-cw";
 import { DecodeurOOK433, TAUX_CAPTEURS } from "./capteurs433.js?v=20261203-auriol";
 import { DemodModeS, Trafic, distanceKm } from "./adsb.js?v=20261122-niveau";
-import { CarteRadar, couleurAltitude, couleurSymbole } from "./carte-adsb.js?v=20261123-ais";
+import { CarteRadar, couleurAltitude, couleurSymbole } from "./carte-adsb.js?v=20261212-carte-osmfr";
 import { MoteurAIS, CANAUX as CANAUX_AIS, decoderMessage as decoderAIS, octetsVersBits, texteMessage as texteAIS, categorie as categorieAIS, couleurNavire, nomNavire } from "./ais.js?v=20261123-ais";
 import { DecodeurSSTV, MODES_SSTV } from "./sstv.js?v=20261122-sstv";
 import { TAUX_CW, DUREE_FENETRE, DUREE_PAS } from "./cw.js?v=20261122-cw";
@@ -26,9 +26,11 @@ import { enteteWav, iqVersOctets, nomFichier, lireEnteteWav, SourceFichierIQ, LI
 import { DecodeurFax, STATIONS as STATIONS_FAX, LARGEUR as LARGEUR_FAX, TAUX_FAX, DECALAGE_USB } from "./fax-meteo.js?v=20261123-fax";
 import { MoteurACARS, LISTES as LISTES_ACARS, texteMessage as texteACARS, mhz as mhzACARS } from "./acars.js?v=20261211-acars-europe";
 import { MoteurTonalites, TAUX_TONALITES, texteCtcss, secondes } from "./tonalites.js?v=20261123-tonalites";
+import { MoteurPOCSAG, DEBITS as DEBITS_POCSAG, FREQUENCES as FREQUENCES_POCSAG, texteMessage as texteMessagePOCSAG, mhz as mhzPOCSAG } from "./pocsag.js?v=20261215-pocsag";
 import { MoteurVumetre, dessiner as dessinerVumetre, frequenceMax, bords as bordsVumetre, BANDES as BANDES_VUMETRE } from "./vumetre.js?v=20261124-vumetre";
-import { DecodeurRTTY, REGLAGES as REGLAGES_RTTY, F_MIN as F_MIN_RTTY, F_MAX as F_MAX_RTTY, TAUX as TAUX_RTTY, N_FFT as N_FFT_RTTY } from "./rtty.js?v=20261126-rtty";
+import { DecodeurRTTY, Multicanal as MulticanalRTTY, MAX_CANAUX as MAX_CANAUX_RTTY, REGLAGES as REGLAGES_RTTY, F_MIN as F_MIN_RTTY, F_MAX as F_MAX_RTTY, TAUX as TAUX_RTTY, N_FFT as N_FFT_RTTY } from "./rtty.js?v=20261219-multicanal";
 import { MesureEcart, mesure4g, bonne4g, resoudre as resoudrePpm, mediane, fmtPpm, FS_4G, FREQS_4G, DUREE_4G } from "./ppm.js?v=20261210-ppm";
+import { charger as chargerEiBi, station as stationEiBi, minutesUtc as minutesUtcEiBi, texteStation as texteStationEiBi } from "./eibi.js?v=20261216-eibi";
 
 const el = (balise, props = {}, ...enfants) => { const e = Object.assign(document.createElement(balise), props); e.append(...enfants); return e; };
 
@@ -1637,12 +1639,15 @@ class DecodeurCW {
 // L'audio (48 kHz, après AGC et squelch) est décodé dans le rappel : environ 1,5 % du temps réel.
 class DecodeurRTTYModule {
   static nom = "Décodeur RTTY";
-  static description = "Télétype RTTY (Baudot) décodé depuis l'audio USB ou LSB : 45,45 Bd / 170 Hz des radioamateurs, 50 Bd / 450 Hz du DWD… Accord automatique sur les tonalités, AFC, ATC contre l'évanouissement.";
+  static modeConseille = "USB";   // pris à l'ouverture si le récepteur est dans un mode numérique
+  static description = "Télétype RTTY (Baudot) décodé depuis l'audio USB ou LSB : 45,45 Bd / 170 Hz des radioamateurs, 50 Bd / 450 Hz du DWD… Réception multicanal (jusqu'à 12 émissions à la fois, une ligne chacune), accord automatique, AFC, ATC contre l'évanouissement, texte seulement si mark et space alternent.";
 
   demarrer() {
     const r = this.ctx.lire("reglages", {});
     this.decodeur = new DecodeurRTTY(1500, r.bauds ?? 45.45, r.shift ?? 170);
     Object.assign(this.decodeur, { usos: r.usos ?? true, afc: r.afc ?? true, seuilDb: r.seuilDb ?? 3 });
+    this.multi = new MulticanalRTTY(this.decodeur);
+    this.multiActif = r.multi ?? true;
     this.derniereAudio = -Infinity; this.silence = false;
     this.ctx.abonner("audio", (a, taux) => this.recevoir(a, taux));
   }
@@ -1653,12 +1658,13 @@ class DecodeurRTTYModule {
     this.silence = !nonNul;
     const haut = this.ctx.mode() !== "LSB";
     if (haut !== this.decodeur.markHaut) this.decodeur.regler({ markHaut: haut });
-    this.decodeur.traiter(a, taux);
+    const x = this.decodeur.traiter(a, taux);
+    if (this.multiActif) this.multi.traiter(x);
   }
 
   memoriser() {
     const d = this.decodeur;
-    this.ctx.ecrire("reglages", { bauds: d.bauds, shift: d.shift, usos: d.usos, afc: d.afc, seuilDb: d.seuilDb });
+    this.ctx.ecrire("reglages", { bauds: d.bauds, shift: d.shift, usos: d.usos, afc: d.afc, seuilDb: d.seuilDb, multi: this.multiActif });
   }
 
   accorder() {
@@ -1705,9 +1711,32 @@ class DecodeurRTTYModule {
       d.regler({ centre: trouve ?? f });
     };
 
+    const multi = el("input", { type: "checkbox", checked: this.multiActif });
+    this.lMulti = el("span", { className: "petit" });
+    this.lMulti.style.marginLeft = "auto";
+    this.corpsMulti = el("tbody");
+    this.listeMulti = el("div", { className: "wspr-liste rtty-liste" },
+      el("table", { className: "adsb-table rtty-table" },
+        el("thead", {}, el("tr", {}, el("th", { textContent: "Centre (Hz)" }), el("th", { textContent: "État" }),
+          el("th", { textContent: "Texte reçu · cliquer pour suivre" }))), this.corpsMulti));
+    this.corpsMulti.onclick = e => {
+      const tr = e.target.closest("tr[data-f]");
+      if (tr) d.regler({ centre: Number(tr.dataset.f) });
+    };
+    multi.onchange = () => {
+      this.multiActif = multi.checked;
+      if (!multi.checked) this.multi.vider();
+      this.listeMulti.hidden = !multi.checked;
+      this.memoriser();
+    };
+    this.listeMulti.hidden = !this.multiActif;
+    const ligneMulti = el("div", { className: "scanner-choix cw-actions" },
+      el("label", { className: "sstv-auto", title: `Décode jusqu'à ${MAX_CANAUX_RTTY} émissions RTTY à la fois entre ${F_MIN_RTTY} et ${F_MAX_RTTY} Hz, une ligne chacune ; un clic sur une ligne y cale le décodeur principal` }, multi, "Réception multicanal"),
+      this.lMulti);
+
     this.zone = el("div", { className: "cw-texte", role: "log", ariaLive: "polite" });
     this.zone.style.whiteSpace = "pre-wrap";
-    this.zone.dataset.vide = "USB ou LSB, squelch ouvert : calez-vous sur une émission RTTY puis « Accorder »…";
+    this.zone.dataset.vide = "USB ou LSB, squelch ouvert : calez-vous sur une émission RTTY (ligne du tableau, clic sur le spectre ou « Accorder »)…";
     this.statut = el("div", { className: "petit" });
     const caseA = (texte, valeur, titre, action) => {
       const c = el("input", { type: "checkbox", checked: valeur });
@@ -1744,13 +1773,30 @@ class DecodeurRTTYModule {
     const contenu = el("div", { className: "cw-contenu" },
       el("div", { className: "scanner-choix" }, choix, accorder),
       el("div", { className: "scanner-choix cw-actions" }, el("label", {}, bauds, " Bd"), el("label", {}, shift, " Hz"), el("label", {}, "centre ", this.centre, " Hz")),
-      this.toile, this.zone, this.statut, options, actions, aide);
+      this.toile, ligneMulti, this.listeMulti, this.zone, this.statut, options, actions, aide);
     const { panneau, dialogue } = panneauAgrandissable(this.ctx, { titre: "Décodeur RTTY", id: "rtty-titre", contenu, actions,
       tailleDefaut: 1.4, defiler: this.zone, attenteTexte: "Texte affiché dans la fenêtre agrandie." });
     this.dialogue = dialogue;
     this.minuterie = setInterval(() => this.rafraichir(), 200);
     this.rafraichir();
     return panneau;
+  }
+
+  remplirMulti() {
+    if (!this.multiActif) { this.lMulti.textContent = ""; return; }
+    const lignes = this.multi.lignes(), d = this.decodeur, corps = this.corpsMulti;
+    this.lMulti.textContent = `${lignes.filter(l => l[1]).length} en réception · ${lignes.length}/${MAX_CANAUX_RTTY} lignes`;
+    while (corps.children.length > lignes.length) corps.lastElementChild.remove();
+    while (corps.children.length < lignes.length) corps.append(el("tr", {}, el("td"), el("td"), el("td", { className: "rtty-texte" })));
+    const car = Math.max(20, Math.floor((this.listeMulti.clientWidth || 500) / 7.2) - 20);
+    lignes.forEach(([f, actif, texte], i) => {
+      const tr = corps.children[i], [tf, te, tt] = tr.children;
+      tr.dataset.f = f;
+      tr.classList.toggle("choisi", Math.abs(f - d.centre) < Math.max(10, d.bauds / 2));
+      tr.classList.toggle("rtty-veille", !actif);
+      const v = [f.toFixed(1), actif ? "● RX" : "○ —", texte.replace(/\n/g, " ").slice(-car)];
+      [tf, te, tt].forEach((td, k) => { if (td.textContent !== v[k]) td.textContent = v[k]; });
+    });
   }
 
   dessiner() {
@@ -1769,6 +1815,9 @@ class DecodeurRTTYModule {
       seg.forEach((v, k) => { const px = l * k / (seg.length - 1), py = h - (v - bas) / (haut - bas) * (h - 4); k ? g.lineTo(px, py) : g.moveTo(px, py); });
       g.stroke();
     }
+    if (this.multiActif) for (const [f, actif] of this.multi.lignes()) {
+      g.fillStyle = actif ? "#ffd250" : "#788296"; g.fillRect(Math.round(x(f)) - 1, h - 8, 2, 8);
+    }
     const [fm, fs] = d.frequences();
     g.setLineDash([4, 3]); g.font = "11px monospace";
     for (const [f, coul, nom] of [[fm, "#ff7a1a", "M"], [fs, "#39ff9f", "S"]]) {
@@ -1784,6 +1833,7 @@ class DecodeurRTTYModule {
       this.zone.scrollTop = this.zone.scrollHeight;
     }
     if (document.activeElement !== this.centre) this.centre.value = Math.round(d.centre);
+    this.remplirMulti();
     this.dessiner();
     const m = this.ctx.mode(), [fm, fs] = d.frequences();
     const t = this.avis && performance.now() < this.finAvis ? this.avis
@@ -1791,7 +1841,7 @@ class DecodeurRTTYModule {
       : !["USB", "LSB"].includes(m) ? `Mode ${m} : passez en USB ou LSB pour décoder`
       : this.silence ? "Squelch fermé : ouvrez-le pour décoder"
       : d.snr === null ? "Analyse de l'audio…"
-      : `Mark ${Math.round(fm)} Hz · space ${Math.round(fs)} Hz · S/B ${Math.round(d.snr)} dB${d.snr < d.seuilDb ? " · sous le seuil" : ""} · ${d.caracteres} car. · ${d.erreurs} err. d'arrêt`;
+      : `Mark ${Math.round(fm)} Hz · space ${Math.round(fs)} Hz · S/B ${Math.round(d.snr)} dB${d.snr < d.seuilDb ? " · sous le seuil" : ""}${d.alternance ? "" : " · pas d'alternance"} · ${d.caracteres} car. · ${d.erreurs} err. d'arrêt`;
     if (this.statut.textContent !== t) this.statut.textContent = t;
   }
 
@@ -2734,6 +2784,91 @@ class DecodeurACARS {
   arreter() { clearInterval(this.minuterie); if (this.dialogue?.open) this.dialogue.close(); }
 }
 
+class DecodeurPOCSAG {
+  static nom = "Décodeur POCSAG";
+  static modeConseille = "NFM";   // pris à l'ouverture si le récepteur est dans un mode numérique
+  static description = "Messages de radiomessagerie (bipeurs) en POCSAG sur le canal du VFO : adresse (RIC), fonction, texte ou numérique. Débits 512, 1200 et 2400 bauds détectés tout seuls. Fréquence préréglée (DAPNET 439,9875 MHz, réseaux e*Message en 466 MHz).";
+
+  demarrer() {
+    this.baud = this.ctx.lire("baud", 0);                      // 0 = auto, sinon index+1 dans DEBITS_POCSAG
+    if (this.baud < 0 || this.baud > DEBITS_POCSAG.length) this.baud = 0;
+    this.freq = this.ctx.lire("freq", FREQUENCES_POCSAG[0][0]);
+    this.cle = ""; this.moteur = null; this.derniersIQ = -Infinity; this.rics = new Map(); this.tout = [];
+    this.ctx.abonner("iq", (re, im, centre, taux) => this.recevoir(re, im, centre, taux));
+  }
+
+  bauds() { return this.baud === 0 ? null : DEBITS_POCSAG[this.baud - 1]; }
+
+  recevoir(re, im, centre, taux) {
+    this.derniersIQ = performance.now();
+    const vfo = this.ctx.frequence(), cle = `${centre}/${taux}/${vfo}/${this.baud}`;
+    if (cle !== this.cle) { this.cle = cle; this.moteur = new MoteurPOCSAG(vfo, centre, taux, this.bauds()); }
+    for (const m of this.moteur.traiter(re, im)) this.message(m);
+  }
+
+  message(m) {
+    this.rics.set(m.ric, performance.now());
+    const ligne = `${new Date().toTimeString().slice(0, 8)}  ${texteMessagePOCSAG(m)}`;
+    this.tout.push(ligne);
+    if (this.tout.length > 2000) this.tout.shift();
+    if (!this.liste) return;
+    this.liste.prepend(el("li", { textContent: ligne }));
+    while (this.liste.childElementCount > 500) this.liste.lastElementChild.remove();
+  }
+
+  allerFreq(f) {
+    this.freq = f; this.ctx.ecrire("freq", f);
+    this.ctx.reglerMode("NFM");
+    this.ctx.reglerFrequence(f);
+  }
+
+  creerPanneau() {
+    const bauds = el("select", { title: "Auto essaie les trois débits à la fois ; en choisir un allège le calcul" });
+    bauds.add(new Option("Auto (512/1200/2400)", 0, false, this.baud === 0));
+    DEBITS_POCSAG.forEach((b, i) => bauds.add(new Option(`${b} bauds`, i + 1, false, this.baud === i + 1)));
+    bauds.onchange = () => { this.baud = Number(bauds.value); this.ctx.ecrire("baud", this.baud); this.cle = ""; };
+    const freq = el("select", { title: "Règle le VFO sur une fréquence POCSAG connue (en FM)" });
+    FREQUENCES_POCSAG.forEach(([f, nom]) => freq.add(new Option(`${mhzPOCSAG(f)} MHz — ${nom}`, f, false, Math.abs(f - this.freq) < 1)));
+    freq.onchange = () => this.allerFreq(Number(freq.value));
+    const haut = el("div", { className: "scanner-choix" }, el("label", { className: "petit" }, "Débit"), bauds, el("label", { className: "petit" }, "Fréquence"), freq);
+    this.statut = el("div", { className: "petit" });
+    this.diag = el("div", { className: "petit" }); this.diag.style.color = "var(--doux)";
+    this.liste = el("ul", { className: "journal aprs-liste" }); this.liste.style.whiteSpace = "pre-wrap";
+    const effacer = el("button", { type: "button", textContent: "Effacer" });
+    effacer.onclick = () => { this.liste.replaceChildren(); this.tout = []; };
+    const copier = el("button", { type: "button", textContent: "Copier" });
+    copier.onclick = () => navigator.clipboard?.writeText(this.tout.join("\n")).then(() => {
+      copier.textContent = "Copié"; setTimeout(() => { copier.textContent = "Copier"; }, 1200);
+    }).catch(() => {});
+    const enregistrer = el("button", { type: "button", textContent: "Enregistrer", title: "Télécharge tous les messages reçus dans un fichier texte" });
+    enregistrer.onclick = () => {
+      const d = new Date(), h = new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "_");
+      const a = el("a", { href: URL.createObjectURL(new Blob([this.tout.join("\n") + "\n"], { type: "text/plain" })), download: `pocsag_${h}.txt` });
+      a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    };
+    const actions = el("div", { className: "scanner-choix cw-actions" }, effacer, copier, enregistrer);
+    const contenu = el("div", { className: "cw-contenu aprs-contenu" }, haut, this.statut, this.diag, this.liste, actions);
+    const { panneau, dialogue } = panneauAgrandissable(this.ctx, { titre: DecodeurPOCSAG.nom, id: "pocsag-titre", contenu, actions,
+      tailleDefaut: 1.0, attenteTexte: "Messages affichés dans la fenêtre agrandie." });
+    this.dialogue = dialogue;
+    this.allerFreq(this.freq);                                 // accord au démarrage (fréquence préréglée)
+    this.minuterie = setInterval(() => this.rafraichir(), 300);
+    this.rafraichir();
+    return panneau;
+  }
+
+  rafraichir() {
+    const m = this.moteur, maj = (e, t) => { if (e.textContent !== t) e.textContent = t; };
+    if (performance.now() - this.derniersIQ > 1500) maj(this.statut, "En attente des échantillons de la clé.");
+    else if (m && !m.dansBande) maj(this.statut, "Le VFO est hors de la bande reçue.");
+    else maj(this.statut, `Écoute sur ${mhzPOCSAG(this.ctx.frequence())} MHz (FM).${m?.niveau != null ? ` niveau ${m.niveau.toFixed(0)} dB` : ""}`);
+    const actifs = [...this.rics.values()].filter(t => performance.now() - t < 600000).length;
+    maj(this.diag, this.derniersIQ > 0 ? `${actifs} adresse(s) vue(s) ces 10 dernières minutes` : "");
+  }
+
+  arreter() { clearInterval(this.minuterie); if (this.dialogue?.open) this.dialogue.close(); }
+}
+
 class FaxMeteo {
   static nom = "Fax météo (WEFAX)";
   static description = "Cartes météo en ondes courtes (DWD Pinneberg, Northwood, Athènes, Boston…) : 120 lignes/min, IOC 576, calage automatique sur le phasage, PNG téléchargés. Station choisie dans une liste.";
@@ -3103,7 +3238,9 @@ class Vumetre {
 }
 
 // ---------------------------------------------------------------- correction PPM
-class CorrectionPPM {
+// Correction PPM : n'est plus un module (12/12/2026) ; app.js l'affiche dans le menu de gauche, sous « Correction ppm »,
+// dans le volet « Mesurer l'erreur de la clé » (démarrée à l'ouverture du volet, arrêtée à sa fermeture).
+export class CorrectionPPM {
   static nom = "Correction PPM";
   static description = "Mesure l'erreur de fréquence de la clé et la corrige : sur un émetteur à la fréquence connue (relais, balise, hotspot) ou par le test 4G (antennes-relais 700/800 MHz).";
 
@@ -3142,7 +3279,7 @@ class CorrectionPPM {
   }
 
   creerPanneau() {
-    this.lPpm = el("div"); this.lPpm.style.fontWeight = "700";
+    this.lPpm = el("div", { className: "petit" }); this.lPpm.style.fontWeight = "700";
     const aide = el("div", { className: "petit", textContent: "Sur la fréquence écoutée : accordez sur un émetteur dont la fréquence est connue (relais, balise, hotspot bien réglé) ; l'écart se mesure pendant qu'il émet." });
     aide.style.color = "var(--doux)";
     this.lEcart = el("div", { className: "petit" });
@@ -3278,4 +3415,42 @@ class CorrectionPPM {
   }
 }
 
-export const MODULES = [SMetre, Vumetre, Memoires, Enregistreur, EnregistreurIQ, Journal, Capteurs433, ModuleStereoRds, ADSB, DecodeurAIS, ScannerFrequences, ModuleSSTV, FaxMeteo, DecodeurCW, DecodeurRTTYModule, DecodeurAPRS, DecodeurFT, DecodeurWSPR, DecodeurACARS, Tonalites, CorrectionPPM];
+class IdentificationEiBi {
+  static nom = "Identification des stations (EiBi)";
+  static description = "Nom de la station de radiodiffusion OC/PO émettant sur la fréquence du VFO, d'après la base EiBi (horaires mondiaux) : langue et zone cible. Surtout utile en ondes courtes et moyennes. N'émet rien.";
+
+  demarrer() {
+    this.index = null;
+    chargerEiBi().then((i) => { this.index = i; this.maj(); }).catch(() => { this.index = new Map(); this.maj(); });
+    this.ctx.abonner("vfo", () => this.maj());
+  }
+
+  maj() {
+    if (!this.elStation) return;
+    if (!this.index) { this.elStation.textContent = ""; this.statut.textContent = "Chargement de la base EiBi\u2026"; return; }
+    const khz = this.ctx.frequence() / 1000;
+    const r = stationEiBi(this.index, khz, minutesUtcEiBi());
+    this.elStation.textContent = texteStationEiBi(r);
+    let total = 0; for (const v of this.index.values()) total += v.length;
+    this.statut.textContent = r
+      ? `${total} émissions connues · ${Math.round(khz)} kHz`
+      : `Aucune station connue sur ${Math.round(khz)} kHz à cette heure (UTC) · ${total} émissions`;
+  }
+
+  creerPanneau() {
+    this.elStation = el("div", {});
+    this.elStation.style.color = "var(--vert, #5bd68a)";
+    this.elStation.style.fontWeight = "bold";
+    this.elStation.style.fontSize = "1.1rem";
+    this.elStation.style.minHeight = "2.4em";
+    this.statut = el("div", { className: "petit" });
+    this.statut.style.color = "var(--doux)";
+    this.minuterie = setInterval(() => this.maj(), 1000);   // suit les changements d'horaire
+    this.maj();
+    return el("div", { className: "cw-contenu" }, this.elStation, this.statut);
+  }
+
+  arreter() { clearInterval(this.minuterie); }
+}
+
+export const MODULES = [SMetre, Vumetre, Memoires, Enregistreur, EnregistreurIQ, Journal, Capteurs433, ModuleStereoRds, ADSB, DecodeurAIS, ScannerFrequences, ModuleSSTV, FaxMeteo, DecodeurCW, DecodeurRTTYModule, DecodeurAPRS, DecodeurFT, DecodeurWSPR, DecodeurACARS, DecodeurPOCSAG, IdentificationEiBi, Tonalites];

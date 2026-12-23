@@ -72,7 +72,7 @@ Les abonnements faits avec `self.abonner()` sont retirés automatiquement au ret
 ## Règles à respecter
 
 1. **Rappels du bus rapides** : ils s'exécutent dans le thread DSP. Pas de réseau, pas d'attente, pas de calcul de plusieurs millisecondes. Pour un traitement lourd, mettre les données dans une `queue.Queue` et les traiter dans un `threading.Thread` du module (arrêté dans `arreter()`).
-2. **Jamais de widget depuis un rappel du bus.** Stocker la valeur (attribut ou `collections.deque`), puis l'afficher depuis un `QTimer` créé dans `creer_widget()` (exemples : `modules/smetre.py`, `modules/journal_activite.py`).
+2. **Jamais de widget depuis un rappel du bus.** Stocker la valeur (attribut ou `collections.deque`), puis l'afficher depuis un `QTimer` créé dans `creer_widget()` (exemples : `modules/smetre.py`, `modules/capteurs_433.py`).
 3. **`regler_frequence` / `regler_mode` uniquement depuis le thread de l'interface** (bouton, `QTimer`), jamais depuis un rappel `niveau`, `audio` ou `iq`.
 4. **Filtres à état** : un filtre appliqué bloc par bloc doit garder son état d'un bloc à l'autre (`scipy.signal.lfilter(..., zi=...)`), sinon des craquements apparaissent à chaque bloc.
 5. **Énumérations Qt** (PySide6 ≥ 6.4) : ne jamais les comparer à un entier. Écrire `Qt.MouseButton.LeftButton`, pas `1`.
@@ -96,7 +96,7 @@ Activer le module, regarder le terminal. Après une modification du fichier : *M
 | `modules/smetre.py`            | abonnement `niveau`, affichage par `QTimer`                  |
 | `modules/memoires.py`          | piloter le récepteur (`regler_frequence`, `regler_mode`), fichier JSON |
 | `modules/enregistreur_wav.py`  | abonnement `audio`, fichier ouvert/fermé avec un verrou      |
-| `modules/journal_activite.py`  | deux sujets, file `deque` du DSP vers l'interface, CSV       |
+| `modules/capteurs_433.py`      | file `deque` du DSP vers l'interface                         |
 | `modules/_modele.py`           | modèle vide à copier                                         |
 
 ## Demander un module à une IA
@@ -106,7 +106,7 @@ Copier ce texte dans l'assistant, en remplaçant la dernière ligne :
 ```text
 Tu écris un module pour SDR Modulaire, récepteur SDR en Python (PySide6, numpy, scipy).
 Lis d'abord la spécification : https://raw.githubusercontent.com/F4HXN/sdr-modulaire/main/MODULES.md
-et inspire-toi de l'exemple : https://raw.githubusercontent.com/F4HXN/sdr-modulaire/main/modules/journal_activite.py
+et inspire-toi de l'exemple : https://raw.githubusercontent.com/F4HXN/sdr-modulaire/main/modules/smetre.py
 Contraintes : un seul fichier .py, une sous-classe de sdrmod.modules.Module avec nom et description,
 rappels du bus rapides et sans widget, affichage par QTimer, tout libérer dans arreter(),
 code et interface en français. Donne le fichier complet, puis comment le tester avec une clé RTL-SDR.

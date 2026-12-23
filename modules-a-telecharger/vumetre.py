@@ -24,7 +24,7 @@ import time
 import numpy as np
 from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QSizePolicy,
                                QVBoxLayout, QWidget)
 
 from sdrmod.modules import Module
@@ -209,20 +209,6 @@ class VueVumetre(QWidget):
         p.end()
 
 
-class FenetreVumetre(QWidget):
-    """Le vu-mètre en grand, dans une fenêtre à part (redimensionnable)."""
-
-    def __init__(self) -> None:
-        super().__init__(None, Qt.WindowType.Window)
-        self.setWindowTitle("Vu-mètre égaliseur")
-        self.resize(900, 460)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.vue = VueVumetre()
-        lay.addWidget(self.vue)
-        self.setStyleSheet("background: #000")
-
-
 class Vumetre(Module):
     nom = "Vu-mètre égaliseur"
     description = ("L'audio découpé en bandes de fréquence, en colonnes de LED vertes, jaunes et rouges avec "
@@ -231,7 +217,6 @@ class Vumetre(Module):
     def demarrer(self) -> None:
         self.moteur = MoteurVumetre()
         self.dernier = 0.0
-        self.fenetre = None
         self._fichier = self.ctx.dossier_donnees("vumetre") / "reglages.json"
         try:
             r = json.loads(self._fichier.read_text(encoding="utf-8"))
@@ -253,6 +238,7 @@ class Vumetre(Module):
 
     def creer_widget(self) -> QWidget:
         w = QWidget()
+        w.setProperty("agrandissable", True)     # détaché : les colonnes de LED remplissent la fenêtre
         lay = QVBoxLayout(w)
         self.vue = VueVumetre()
         self.vue.setMinimumHeight(170)
@@ -269,10 +255,6 @@ class Vumetre(Module):
         self.c_reflet.toggled.connect(self._sur_reflet)
         ligne.addWidget(self.c_reflet)
         ligne.addStretch(1)
-        b_grand = QPushButton("Agrandir")
-        b_grand.setToolTip("Affiche le vu-mètre en grand dans une fenêtre à part")
-        b_grand.clicked.connect(self.agrandir)
-        ligne.addWidget(b_grand)
         lay.addLayout(ligne)
         self.statut = QLabel()
         self.statut.setStyleSheet("color: gray")
@@ -291,13 +273,6 @@ class Vumetre(Module):
         self.reflet = oui
         self._retenir()
 
-    def agrandir(self) -> None:
-        if self.fenetre is None:
-            self.fenetre = FenetreVumetre()
-        self.fenetre.show()
-        self.fenetre.raise_()
-        self.fenetre.activateWindow()
-
     def _rafraichir(self) -> None:
         maintenant = time.monotonic()
         dt = min(0.1, maintenant - self._avant)
@@ -306,8 +281,6 @@ class Vumetre(Module):
         fmax = frequence_max(mode)
         niveaux, cretes = self.moteur.image(dt, self.bandes, fmax, maintenant - self.dernier < 0.5)
         self.vue.montrer(niveaux, cretes, self.reflet)
-        if self.fenetre is not None and self.fenetre.isVisible():
-            self.fenetre.vue.montrer(niveaux, cretes, self.reflet)
         cle = (self.bandes, fmax, mode)
         if cle != self._cle:
             self._cle = cle
@@ -321,6 +294,3 @@ class Vumetre(Module):
     def arreter(self) -> None:
         if hasattr(self, "minuterie"):
             self.minuterie.stop()
-        if self.fenetre is not None:
-            self.fenetre.close()
-            self.fenetre = None

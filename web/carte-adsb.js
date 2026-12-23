@@ -4,10 +4,12 @@
 // le symbole, indicatif, ancienneté, trace) et navires AIS (orientés selon leur route, vecteur vitesse
 // sur 6 minutes, carré pour une station côtière, losange pour une aide à la navigation). Molette : zoom ; glisser : déplacer ;
 // clic : choisir un avion ou un point ; double-clic : recentrer.
+// Fond au choix (liste en haut à droite de la carte, retenu pour toutes les cartes) : radar dessiné (sans
+// Internet) ou tuiles OpenStreetMap, OSM France (par défaut), OpenTopoMap, ou OpenStreetMap en sombre. Projection de Mercator
+// (celle des tuiles) pour tous les fonds.
 
 import { distanceKm } from "./adsb.js?v=20261122-niveau";
 
-const KM_DEG = 111.32;
 const decoder = l => { const p = []; let x = 0, y = 0; for (let i = 0; i < l.length; i += 2) { x += l[i]; y += l[i + 1]; p.push([x / 100, y / 100]); } return p; };
 // Fond de carte mondial (~230 Ko) : chargé seulement à la première ouverture de la carte.
 let COTES = [], FRONTIERES = [], chargement = null;
@@ -22,6 +24,55 @@ function chargerFond() {
   });
   return chargement;
 }
+
+// ---------------------------------------------------------------- fonds de carte en tuiles
+// Les domaines des tuiles doivent figurer dans img-src de la politique de sécurité du site (nginx).
+const OSM = '© les contributeurs d’<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
+export const FONDS = [
+  { id: "radar", nom: "Radar (sans Internet)" },
+  { id: "osm", nom: "OpenStreetMap", url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png", max: 19, clair: true, attrib: OSM },
+  { id: "osmfr", nom: "OpenStreetMap France", url: "https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png", sous: "abc", max: 20, clair: true,
+    attrib: `Tuiles <a href="https://www.openstreetmap.fr/" target="_blank" rel="noopener">OpenStreetMap France</a> · ${OSM}` },
+  { id: "topo", nom: "Relief (OpenTopoMap)", url: "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", sous: "abc", max: 17, clair: true,
+    attrib: `Style <a href="https://opentopomap.org/" target="_blank" rel="noopener">OpenTopoMap</a> (CC-BY-SA) · ${OSM}, SRTM` },
+  // Sombre : les tuiles OpenStreetMap (même cache), couleurs inversées par le navigateur ; les plans sombres
+  // gratuits, CARTO compris, demandent maintenant une clé.
+  { id: "sombre", nom: "Sombre (OpenStreetMap)", url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png", max: 19,
+    filtre: "invert(1) hue-rotate(180deg) brightness(.85) contrast(.9) saturate(.6)", attrib: OSM },
+];
+const CLE_FOND = "sdr-web/fond-carte";
+// Par défaut (aucun choix retenu) : OpenStreetMap France.
+const lireFond = () => { const id = localStorage.getItem(CLE_FOND) ?? "osmfr"; return FONDS.find(f => f.id === id) || FONDS[0]; };
+const cartes = new Set();                       // cartes à redessiner quand une tuile arrive
+const tuiles = new Map();                       // url → { img, ok, erreur }, plus récentes à la fin
+const MAX_TUILES = 600;
+function urlTuile(fond, z, x, y) {
+  return fond.url.replace("{s}", fond.sous ? fond.sous[(x + y) % fond.sous.length] : "").replace("{z}", z).replace("{x}", x).replace("{y}", y);
+}
+/** Tuile chargée (image), ou null ; charger : la demande si elle n'est pas en cache. */
+function tuile(fond, z, x, y, charger) {
+  const url = urlTuile(fond, z, x, y);
+  let t = tuiles.get(url);
+  if (t) { tuiles.delete(url); tuiles.set(url, t); return t.ok ? t.img : null; }
+  if (!charger) return null;
+  const img = new Image();
+  t = { img, ok: false, erreur: false };
+  img.onload = () => { t.ok = true; for (const c of cartes) c.planifier(); };
+  img.onerror = () => { t.erreur = true; for (const c of cartes) c.planifier(); };
+  img.referrerPolicy = "strict-origin-when-cross-origin";
+  img.src = url;
+  tuiles.set(url, t);
+  if (tuiles.size > MAX_TUILES) for (const u of [...tuiles.keys()].slice(0, 100)) { const v = tuiles.get(u); if (v.ok || v.erreur) tuiles.delete(u); }
+  return null;
+}
+const enErreur = (fond, z, x, y) => tuiles.get(urlTuile(fond, z, x, y))?.erreur;
+
+// Mercator : x et y de 0 à 1 sur le monde.
+const LAT_MAX = 85.05;
+const mx = lon => (lon + 180) / 360;
+const my = lat => { const p = Math.max(-LAT_MAX, Math.min(LAT_MAX, lat)) * Math.PI / 180; return (1 - Math.log(Math.tan(p) + 1 / Math.cos(p)) / Math.PI) / 2; };
+const latDeY = y => Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
+const TOUR_KM = 40075.016686;
 
 /** Couleur selon l'altitude : vert au sol, jaune vers 15 000 ft, magenta au-dessus de 35 000 ft. */
 export function couleurAltitude(alt) {
@@ -45,15 +96,30 @@ const anciennete = t => { const s = (Date.now() - t) / 1000; return s < 90 ? `${
 export class CarteRadar {
   constructor(canvas, { surChoix } = {}) {
     this.c = canvas; this.ctx = canvas.getContext("2d");
-    this.lat0 = 46.6; this.lon0 = 2.4; this.kmPx = 2.5;   // km par pixel
+    this.lat0 = 46.6; this.lon0 = 2.4; this.kmPx = 2.5;   // km par pixel (au centre de la vue)
     this.selection = null; this.surChoix = surChoix;
     this.avions = []; this.points = []; this.navires = []; this.station = null;
+    this.fond = lireFond(); this.attente = 0;
+    cartes.add(this);
+    // Cadre autour du canevas : liste des fonds (en haut à droite) et mentions des sources (en bas à droite).
+    const cadre = document.createElement("div"); cadre.className = "carte-cadre";
+    canvas.replaceWith(cadre); cadre.append(canvas);
+    this.choixFond = document.createElement("select"); this.choixFond.className = "carte-fond";
+    this.choixFond.setAttribute("aria-label", "Fond de carte"); this.choixFond.title = "Fond de carte (retenu pour toutes les cartes)";
+    for (const f of FONDS) this.choixFond.add(new Option(f.nom, f.id, false, f === this.fond));
+    this.choixFond.onchange = () => {
+      localStorage.setItem(CLE_FOND, this.choixFond.value);
+      for (const c of cartes) c.changerFond(lireFond());
+    };
+    this.mentions = document.createElement("div"); this.mentions.className = "carte-mentions";
+    cadre.append(this.choixFond, this.mentions);
+    this.majMentions();
     chargerFond().then(() => this.dessiner());
     let glisse = null;
     canvas.addEventListener("wheel", e => {
       e.preventDefault();
       const [lat, lon] = this.versGeo(e.offsetX, e.offsetY), f = e.deltaY < 0 ? 1 / 1.2 : 1.2;
-      this.kmPx = Math.max(0.05, Math.min(50, this.kmPx * f));
+      this.kmPx = Math.max(this.kmPxMin, Math.min(50, this.kmPx * f));
       const [x, y] = this.versEcran(lat, lon);           // garde le point sous la souris
       this.deplacer(x - e.offsetX, y - e.offsetY); this.dessiner();
     }, { passive: false });
@@ -73,15 +139,33 @@ export class CarteRadar {
 
   get W() { return this.c.clientWidth; }
   get H() { return this.c.clientHeight; }
+  // Échelle : largeur du monde en pixels (S) ; kmPx est l'échelle au centre de la vue.
+  get kmPx() { return TOUR_KM * Math.cos(this.lat0 * Math.PI / 180) / this.S; }
+  set kmPx(v) { this.S = TOUR_KM * Math.cos(this.lat0 * Math.PI / 180) / v; }
+  get kmPxMin() { return this.fond.url ? 0.002 : 0.05; }   // zoom plus serré sur les tuiles (rues, ports)
   versEcran(lat, lon) {
-    return [this.W / 2 + (lon - this.lon0) * Math.cos(this.lat0 * Math.PI / 180) * KM_DEG / this.kmPx,
-      this.H / 2 - (lat - this.lat0) * KM_DEG / this.kmPx];
+    return [this.W / 2 + (mx(lon) - mx(this.lon0)) * this.S, this.H / 2 + (my(lat) - my(this.lat0)) * this.S];
   }
   versGeo(x, y) {
-    const lat = this.lat0 - (y - this.H / 2) * this.kmPx / KM_DEG;
-    return [lat, this.lon0 + (x - this.W / 2) * this.kmPx / (KM_DEG * Math.cos(this.lat0 * Math.PI / 180))];
+    const lat = latDeY(my(this.lat0) + (y - this.H / 2) / this.S);
+    return [lat, (mx(this.lon0) + (x - this.W / 2) / this.S) * 360 - 180];
   }
-  deplacer(dx, dy) { [this.lat0, this.lon0] = this.versGeo(this.W / 2 + dx, this.H / 2 + dy); }
+  deplacer(dx, dy) {
+    const S = this.S;
+    [this.lat0, this.lon0] = this.versGeo(this.W / 2 + dx, this.H / 2 + dy);
+    this.lat0 = Math.max(-80, Math.min(80, this.lat0)); this.lon0 = ((this.lon0 + 540) % 360) - 180;
+    this.S = S;                                         // glisser ne change pas le zoom
+  }
+  planifier() { if (!this.attente) this.attente = requestAnimationFrame(() => { this.attente = 0; this.dessiner(); }); }
+  changerFond(fond) {
+    this.fond = fond; this.choixFond.value = fond.id; this.majMentions();
+    if (this.kmPx < this.kmPxMin) this.kmPx = this.kmPxMin;
+    this.dessiner();
+  }
+  majMentions() {
+    this.mentions.innerHTML = this.fond.attrib || "";
+    this.mentions.hidden = !this.fond.attrib;
+  }
 
   /** Cadre la vue sur la station, ou à défaut sur les avions connus. */
   centrer() {
@@ -90,7 +174,7 @@ export class CarteRadar {
     else if (pos.length) { this.lat0 = pos.reduce((s, a) => s + a.lat, 0) / pos.length; this.lon0 = pos.reduce((s, a) => s + a.lon, 0) / pos.length; }
     let rayon = this.navires.length && !this.avions.length ? 10 : 250;
     for (const a of pos) rayon = Math.max(rayon, distanceKm(this.lat0, this.lon0, a.lat, a.lon) * 1.15);
-    this.kmPx = Math.max(0.05, Math.min(50, 2 * rayon / Math.min(this.W || 600, this.H || 400)));
+    this.kmPx = Math.max(this.kmPxMin, Math.min(50, 2 * rayon / Math.min(this.W || 600, this.H || 400)));
     this.dessiner();
   }
 
@@ -118,16 +202,20 @@ export class CarteRadar {
     if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.fillStyle = "#040912"; g.fillRect(0, 0, W, H);
+    const fond = this.fond, clair = !!fond.clair;
+    const manque = fond.url ? this.dessinerTuiles(g, W, H) : 0;
 
     // Cercles de distance autour de la station (ou du centre de la vue).
     const ref = this.station || { lat: this.lat0, lon: this.lon0 }, [cx, cy] = this.versEcran(ref.lat, ref.lon);
-    const pas = [1, 2, 5, 10, 25, 50, 100, 200, 500].find(p => p / this.kmPx > 70) || 500;
-    g.strokeStyle = "rgba(57,255,159,.16)"; g.fillStyle = "rgba(57,255,159,.55)"; g.lineWidth = 1; g.font = "11px ui-monospace, monospace";
+    const pas = [0.1, 0.2, 0.5, 1, 2, 5, 10, 25, 50, 100, 200, 500].find(p => p / this.kmPx > 70) || 500;
+    g.strokeStyle = clair ? "rgba(0,70,110,.4)" : "rgba(57,255,159,.16)"; g.fillStyle = clair ? "rgba(0,60,100,.85)" : "rgba(57,255,159,.55)";
+    g.lineWidth = 1; g.font = "11px ui-monospace, monospace";
     for (let r = pas, i = 0; i < 12; r += pas, i++) {
       g.beginPath(); g.arc(cx, cy, r / this.kmPx, 0, 2 * Math.PI); g.stroke();
-      g.fillText(`${r} km`, cx + 4, cy - r / this.kmPx - 3);
+      g.fillText(`${String(Math.round(r * 10) / 10).replace(".", ",")} km`, cx + 4, cy - r / this.kmPx - 3);
     }
-    g.beginPath(); g.moveTo(cx, 0); g.lineTo(cx, H); g.moveTo(0, cy); g.lineTo(W, cy); g.strokeStyle = "rgba(57,255,159,.08)"; g.stroke();
+    g.beginPath(); g.moveTo(cx, 0); g.lineTo(cx, H); g.moveTo(0, cy); g.lineTo(W, cy);
+    g.strokeStyle = clair ? "rgba(0,70,110,.18)" : "rgba(57,255,159,.08)"; g.stroke();
 
     // Côtes et frontières.
     const trace = (lignes, style, tirets) => {
@@ -140,8 +228,10 @@ export class CarteRadar {
       }
       g.stroke(); g.setLineDash([]);
     };
-    g.lineWidth = 1.2; trace(COTES, "rgba(0,229,255,.55)", []);
-    g.lineWidth = 1; trace(FRONTIERES, "rgba(0,229,255,.28)", [4, 4]);
+    if (!fond.url) {                                   // les tuiles ont déjà leurs côtes et frontières
+      g.lineWidth = 1.2; trace(COTES, "rgba(0,229,255,.55)", []);
+      g.lineWidth = 1; trace(FRONTIERES, "rgba(0,229,255,.28)", [4, 4]);
+    } else { g.shadowColor = "rgba(0,0,0,.85)"; g.shadowBlur = 3; }   // avions et textes lisibles sur la carte
 
     if (this.station) {
       g.fillStyle = "#ffd166"; g.beginPath(); g.arc(cx, cy, 4, 0, 2 * Math.PI); g.fill();
@@ -222,8 +312,43 @@ export class CarteRadar {
     }
 
     // Échelle et légende.
-    g.fillStyle = "rgba(4,9,18,.75)"; g.fillRect(8, H - 26, 230, 18);
-    g.fillStyle = "#9fb3c8"; g.font = "11px ui-monospace, monospace";
-    g.fillText(`cercles tous les ${pas} km · molette : zoom`, 14, H - 13);
+    g.shadowColor = "transparent"; g.shadowBlur = 0;
+    const legende = `cercles tous les ${String(pas).replace(".", ",")} km · molette : zoom${manque ? " · tuiles indisponibles (hors ligne ?)" : ""}`;
+    g.font = "11px ui-monospace, monospace";
+    g.fillStyle = "rgba(4,9,18,.75)"; g.fillRect(8, H - 26, g.measureText(legende).width + 12, 18);
+    g.fillStyle = manque ? "#ffd166" : "#9fb3c8";
+    g.fillText(legende, 14, H - 13);
+  }
+
+  /** Tuiles du fond visibles (niveau entier le plus proche, agrandies ou réduites) ; une tuile pas encore
+   *  arrivée est remplacée par un morceau agrandi d'une tuile parente déjà en cache. Rend vrai si des tuiles
+   *  n'ont pas pu être chargées et qu'aucune n'est affichée. */
+  dessinerTuiles(g, W, H) {
+    const fond = this.fond, dpr = window.devicePixelRatio || 1;
+    const z = Math.max(0, Math.min(fond.max, Math.round(Math.log2(this.S * dpr / 256))));
+    const n = 2 ** z, ts = this.S / n;
+    const ox = W / 2 - mx(this.lon0) * this.S, oy = H / 2 - my(this.lat0) * this.S;
+    const x0 = Math.floor(-ox / ts), x1 = Math.floor((W - ox) / ts);
+    const y0 = Math.max(0, Math.floor(-oy / ts)), y1 = Math.min(n - 1, Math.floor((H - oy) / ts));
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) > 400) return false;     // garde-fou
+    g.imageSmoothingEnabled = true;
+    g.filter = fond.filtre || "none";
+    let vues = 0, erreurs = 0;
+    for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) {
+      const x = ((tx % n) + n) % n, px = ox + tx * ts, py = oy + ty * ts;
+      const img = tuile(fond, z, x, ty, true);
+      if (img) { g.drawImage(img, px, py, ts + 0.5, ts + 0.5); vues++; continue; }
+      if (enErreur(fond, z, x, ty)) erreurs++;
+      for (let k = 1; k <= 5 && k <= z; k++) {               // parent déjà chargé : morceau agrandi
+        const p = tuile(fond, z - k, x >> k, ty >> k, false);
+        if (!p) continue;
+        const cote = p.naturalWidth / 2 ** k;
+        g.drawImage(p, (x % 2 ** k) * cote, (ty % 2 ** k) * cote, cote, cote, px, py, ts + 0.5, ts + 0.5);
+        break;
+      }
+    }
+    g.filter = "none";
+    if (fond.clair) { g.fillStyle = "rgba(4,9,18,.08)"; g.fillRect(0, 0, W, H); }   // un rien plus sombre : contraste des symboles
+    return erreurs > 0 && vues === 0;
   }
 }

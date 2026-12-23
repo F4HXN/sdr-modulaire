@@ -9,7 +9,6 @@
    -10,3 ppm, réglage actuel -5 (écart direct) puis 0 (écart replié au-delà de ±7,5 kHz).
 """
 
-import importlib.util
 import os
 import sys
 import time
@@ -20,9 +19,7 @@ import numpy as np
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 RACINE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RACINE))
-spec = importlib.util.spec_from_file_location("correction_ppm", RACINE / "modules-a-telecharger" / "correction_ppm.py")
-C = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(C)
+from sdrmod import correction_ppm as C      # intégrée à l'application depuis le 12/12/2026
 
 alea = np.random.default_rng(1)
 

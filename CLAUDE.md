@@ -92,6 +92,6 @@ du catalogue → le recopier dans le site, régénérer et resigner.
 
 ## Pistes
 
-Faites : stéréo + RDS, scanners, ADS-B, capteurs 433, rigctl, SSTV, CW, APRS, FT8/FT4/FT2 (decodeur_ft.py ; FT2 = jt9 de WSJT-X Improved, tests/test_decodeur_ft.py), correction PPM (correction_ppm.py, ctx.ppm/regler_ppm/gain), CTCSS/DTMF, enregistreur IQ, ACARS, fax météo, AIS, convertisseur HF, SDR Web, WSPR (decodeur_wspr.py, wsprd ; tests/test_decodeur_wspr.py), sources rtl_tcp, son réseau et fichier audio.
-Restent : envoi APRS vers aprs.jerko.fr,
+Faites : stéréo + RDS, scanners, ADS-B, capteurs 433, rigctl, SSTV, CW, APRS, FT8/FT4/FT2 (decodeur_ft.py ; FT2 = jt9 de WSJT-X Improved, tests/test_decodeur_ft.py), correction PPM (sdrmod/correction_ppm.py : plus un module depuis le 12/12/2026, volet « Mesurer l'erreur de la clé » du panneau Réglages, fenetre._basculer_mesure_ppm ; modules.NOMS_INTEGRES/FICHIERS_INTEGRES font ignorer l'ancienne copie installée et l'entrée du catalogue), fonds de carte (sdrmod/fond_carte.py, 12/12/2026 : radar, OpenStreetMap, OSM France, OpenTopoMap, OSM sombre inversé — CARTO demande une clé ; cartes ADS-B/APRS/AIS en Mercator, km_px = propriété sur S ; tuiles en cache 7 j dans ~/.config/sdr-modulaire/cache/tuiles ; tests/test_fond_carte.py), CTCSS/DTMF, enregistreur IQ, ACARS, fax météo, AIS, convertisseur HF, SDR Web, WSPR (decodeur_wspr.py, wsprd ; tests/test_decodeur_wspr.py), sources rtl_tcp, son réseau et fichier audio.
+Restent : envoi APRS vers APRS-IS,
 sortie MQTT vers InfluxDB/Grafana, écoute à distance par le web.

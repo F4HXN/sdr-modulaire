@@ -10,9 +10,11 @@ longues qu'un bloc.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 
@@ -81,6 +83,28 @@ def choisir_index(cles: list[dict], serie: str, index: int) -> int:
         branchees = ", ".join(c["serie"] or "?" for c in cles) or "aucune"
         raise RuntimeError(f"La clé n° {serie} n'est pas branchée (clés présentes : {branchees}).")
     return index if index in memes else memes[0]
+
+
+def programmes_sur_la_cle() -> list[str]:
+    """Autres programmes de l'utilisateur qui tiennent une clé RTL2832U (Linux ; liste vide ailleurs)."""
+    cles = set()
+    for d in Path("/sys/bus/usb/devices").glob("*"):
+        try:
+            if (d / "idVendor").read_text().strip() == "0bda" and (d / "idProduct").read_text().strip() in ("2832", "2838"):
+                cles.add(f"/dev/bus/usb/{int((d / 'busnum').read_text()):03d}/{int((d / 'devnum').read_text()):03d}")
+        except (OSError, ValueError):
+            continue
+    trouves = []
+    for p in Path("/proc").glob("[0-9]*") if cles else ():
+        try:
+            if int(p.name) == os.getpid() or not any(os.readlink(f) in cles for f in (p / "fd").iterdir()):
+                continue
+            commande = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:                     # programme d'un autre utilisateur, ou terminé entre-temps
+            continue
+        nom = "un autre SDR Modulaire" if "sdrmod" in commande else os.path.basename(commande.split(" ")[0])
+        trouves.append(f"{nom} (processus {p.name})")
+    return trouves
 
 
 class SourceRtlSdr(Source):

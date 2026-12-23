@@ -9,15 +9,17 @@ le traitement dans le navigateur. En ligne : https://rtl-sdr.fr/sdr-web.html
 | `dsp.js`        | NCO, filtres décimants à état, FFT, démodulateurs, AGC      | MIT |
 | `audio.js`      | sortie audio (AudioWorklet, tampon circulaire)              | MIT |
 | `simulation.js` | source simulée (émetteurs fictifs), plus proposée dans la page : sert au développement | MIT |
-| `modules.js`    | modules à chaud : S-mètre, vu-mètre égaliseur, mémoires, enregistreurs WAV et IQ, journal, capteurs 433 MHz, stéréo et RDS, ADS-B, AIS (navires), scanners de mémoires et de fréquences, décodeurs SSTV, fax météo, CW, RTTY, APRS, FT8, FT4, WSPR et ACARS, tonalités CTCSS et DTMF, correction PPM | MIT |
+| `modules.js`    | modules à chaud : S-mètre, vu-mètre égaliseur, mémoires, enregistreurs WAV et IQ, journal, capteurs 433 MHz, stéréo et RDS, ADS-B, AIS (navires), scanners de mémoires et de fréquences, décodeurs SSTV, fax météo, CW, RTTY, APRS, FT8, FT4, WSPR, ACARS et POCSAG, tonalités CTCSS et DTMF, correction PPM | MIT |
 | `ft8-worker.js` | décode les créneaux UTC FT8 (15 s) ou FT4 (7,5 s) depuis l’audio USB, sans bloquer l’interface | MIT |
 | `ft8-lib/` | moteur WebAssembly ft8_lib pour le décodage FT8 et FT4 | voir `ft8-lib/LICENSE.txt` |
-| `sstv.js`       | décodeur SSTV (Martin, Scottie, Robot, PD) : VIS, calage des lignes sur les tops de synchro ; même algorithme que `modules-a-telecharger/sstv.py` | MIT |
+| `sstv.js`       | décodeur SSTV (Martin, Scottie, Robot, PD) : VIS, calage des lignes sur les tops de synchro ; algorithme d'origine de `modules-a-telecharger/sstv.py`, sans la reprise d'image ni le filtre de bruit ajoutés le 23/12/2026 | MIT |
 | `capteurs433.js` | décodeur OOK des sondes Nexus-T, Nexus-TH, Rubicson et Auriol HG02832 (433,92 MHz), en plus de rtl_433 | MIT |
 | `adsb.js`       | ADS-B : démodulation Mode S, CRC-24, positions CPR, suivi des avions | MIT |
 | `ais.js` | AIS : démodulation GMSK 9 600 bauds, HDLC, CRC, messages (positions, identité, stations, aides) ; même algorithme que `modules-a-telecharger/decodeur_ais.py` | MIT |
 | `fax-meteo.js` | fax météo (WEFAX) : signaux de départ et d'arrêt, phasage, pente, lignes ; même algorithme que `modules-a-telecharger/fax_meteo.py` | MIT |
 | `acars.js` | ACARS : démodulation MSK cohérente, trame, CRC-16 et correction, plusieurs fréquences ensemble ; même algorithme que `modules-a-telecharger/decodeur_acars.py` | MIT |
+| `eibi.js` | identification des stations OC/PO (base EiBi) : lit `/eibi/courant.csv`, recherche par fréquence et heure UTC ; même logique que `modules-a-telecharger/identification_eibi.py` | MIT |
+| `pocsag.js` | POCSAG : discriminateur FM, horloge de Gardner, BCH(31,21), 512/1200/2400 bauds ; même algorithme que `modules-a-telecharger/decodeur_pocsag.py` | MIT |
 | `enregistreur-iq.js` | enregistreur IQ : WAV 8 bits à la SDR# (bloc `auxi`), source « fichier » pour la relecture ; même format que `modules-a-telecharger/enregistreur_iq.py` | MIT |
 | `vumetre.js` | vu-mètre égaliseur à LED : bandes de l'audio par FFT, échelle automatique, balistique et dessin ; même calcul que `modules-a-telecharger/vumetre.py` | MIT |
 | `tonalites.js`  | CTCSS (DFT sur 2 s, interpolation, 52 tonalités normalisées), DTMF (Goertzel) et 1750 Hz ; même algorithme que `modules-a-telecharger/tonalites.py` | MIT |

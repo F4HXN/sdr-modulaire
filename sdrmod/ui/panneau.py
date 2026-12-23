@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QProgressBar, QPushButton, QSlider,
-                               QSpinBox, QVBoxLayout, QWidget)
+                               QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QSlider,
+                               QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
 from ..config import TAILLES_FFT, TAUX_ECHANTILLONNAGE, Reglages
 
@@ -28,6 +28,7 @@ class PanneauReglages(QWidget):
     gain_change = Signal(object)        # float | None
     ajuster_gain = Signal()
     ppm_change = Signal(int)
+    mesure_ppm_basculee = Signal(bool)   # volet « Mesurer l'erreur de la clé » ouvert / fermé
     direct_change = Signal(int)
     convertisseur_change = Signal(float)   # Hz
     bias_t_change = Signal(bool)
@@ -102,6 +103,24 @@ class PanneauReglages(QWidget):
         self.ppm.setValue(r.ppm)
         self.ppm.valueChanged.connect(self.ppm_change)
         f.addRow("Correction (ppm)", self.ppm)
+
+        # Mesure de l'erreur de la clé (ancien module Correction PPM) : volet replié par défaut, en bas du
+        # panneau (cadre « Erreur de la clé ») ; la fenêtre y place le widget de sdrmod/correction_ppm.py à
+        # l'ouverture et l'arrête à la fermeture.
+        self.b_mesure_ppm = QToolButton()
+        self.b_mesure_ppm.setCheckable(True)
+        self.b_mesure_ppm.setText("Mesurer l'erreur de la clé")
+        self.b_mesure_ppm.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.b_mesure_ppm.setArrowType(Qt.ArrowType.RightArrow)
+        self.b_mesure_ppm.setObjectName("bouton_volet")      # bleu nuit comme les autres (__main__.BOUTONS)
+        self.b_mesure_ppm.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.b_mesure_ppm.setToolTip("Mesure l'erreur de fréquence de la clé sur un émetteur connu, ou par le test 4G "
+                                     "(antennes-relais 700 / 800 MHz), et la corrige")
+        self.b_mesure_ppm.toggled.connect(self._basculer_mesure_ppm)
+        self.zone_mesure_ppm = QWidget()
+        self.zone_mesure_ppm.setLayout(QVBoxLayout())
+        self.zone_mesure_ppm.layout().setContentsMargins(0, 0, 0, 0)
+        self.zone_mesure_ppm.hide()
 
         self.direct = QComboBox()
         self.direct.addItems(["Désactivé", "Branche I", "Branche Q (HF, V3)"])
@@ -190,10 +209,19 @@ class PanneauReglages(QWidget):
         f.addRow("Plafond", self.n_max)
         bouton = QPushButton("Échelle auto")
         bouton.clicked.connect(self.auto_echelle)
-        ligne = QHBoxLayout()
-        ligne.addWidget(self.n_lbl, 1)
-        ligne.addWidget(bouton)
-        f.addRow(ligne)
+        colonne = QVBoxLayout()                 # niveaux puis bouton, centrés et détachés des curseurs
+        colonne.setContentsMargins(0, 6, 0, 4)
+        colonne.setSpacing(10)
+        colonne.addWidget(self.n_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+        colonne.addWidget(bouton, 0, Qt.AlignmentFlag.AlignHCenter)
+        f.addRow(colonne)
+        racine.addWidget(g)
+
+        # --- Erreur de la clé (mesure de la correction ppm), en bas du panneau
+        g = QGroupBox("Erreur de la clé")
+        v = QVBoxLayout(g)
+        v.addWidget(self.b_mesure_ppm)
+        v.addWidget(self.zone_mesure_ppm)
         racine.addWidget(g)
         racine.addStretch(1)
 
@@ -312,6 +340,21 @@ class PanneauReglages(QWidget):
             return None
         return self._gains[self.gain.value()]
 
+    def _basculer_mesure_ppm(self, ouvert: bool) -> None:
+        self.b_mesure_ppm.setArrowType(Qt.ArrowType.DownArrow if ouvert else Qt.ArrowType.RightArrow)
+        self.zone_mesure_ppm.setVisible(ouvert)
+        self.mesure_ppm_basculee.emit(ouvert)
+
+    def placer_mesure_ppm(self, widget: "QWidget | None") -> None:
+        """Met le widget de mesure dans le volet (None le vide)."""
+        lay = self.zone_mesure_ppm.layout()
+        while lay.count():
+            w = lay.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        if widget is not None:
+            lay.addWidget(widget)
+
     def _emettre_gain(self, *_):
         self.gain.setEnabled(not self.gain_auto.isChecked())
         self._maj_libelles()
@@ -330,7 +373,7 @@ class PanneauReglages(QWidget):
     def _maj_libelles(self) -> None:
         g = self.gain_actuel()
         if g is None:
-            self.gain_lbl.setText("auto")
+            self.gain_lbl.setText("")   # « Auto » est déjà coché à gauche
         elif self.unite_gain == "%":
             self.gain_lbl.setText(f"{g:.0f} %")
         else:

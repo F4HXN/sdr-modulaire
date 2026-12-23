@@ -22,9 +22,9 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel, QPlainTextEdit,
+from PySide6.QtWidgets import (QComboBox, QDockWidget, QHBoxLayout, QLabel, QPlainTextEdit,
                                QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 from scipy.signal import resample_poly
 
@@ -130,6 +130,7 @@ def decoder(executable, dossier: Path, signal, taux: int, utc: float, mode: str)
 
 
 class DecodeurFT(Module):
+    mode_conseille = "USB"     # pris à l'ouverture si le récepteur est dans un mode numérique (comme SDR Web)
     nom = "Décodeur FT8 / FT4 / FT2"
     description = ("Décode les messages FT8, FT4 et FT2 reçus en USB avec jt9 (WSJT-X ; FT2 : WSJT-X Improved 3.1). "
                    "Horloge UTC synchronisée requise.")
@@ -215,12 +216,8 @@ class DecodeurFT(Module):
     def creer_widget(self) -> QWidget:
         panneau = QWidget()
         panneau.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        self.disposition = QVBoxLayout(panneau)
-        self.disposition.setContentsMargins(4, 4, 4, 4)
-        self.contenu = QWidget()
-        self.disposition.addWidget(self.contenu)
-        layout = QVBoxLayout(self.contenu)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout = QVBoxLayout(panneau)
+        layout.setContentsMargins(4, 4, 4, 4)
         ligne = QHBoxLayout()
         self.choix = QComboBox()
         self.choix.addItems(list(MODES))
@@ -234,11 +231,7 @@ class DecodeurFT(Module):
         self._remplir_bandes()
         effacer = QPushButton("Effacer")
         effacer.clicked.connect(lambda: self.zone.clear())
-        self.ouvrir = QPushButton("Agrandir")
-        self.ouvrir.clicked.connect(self.agrandir)
-        self.reduire = QPushButton("Réduire")
-        self.reduire.hide()
-        for bouton in (self.choix, self.bande, effacer, self.ouvrir, self.reduire):
+        for bouton in (self.choix, self.bande, effacer):
             ligne.addWidget(bouton)
         layout.addLayout(ligne)
         self.zone = QPlainTextEdit()
@@ -246,19 +239,14 @@ class DecodeurFT(Module):
         self.zone.setReadOnly(True)
         self.zone.setMaximumBlockCount(200)
         self.zone.setPlaceholderText("UTC · dB · Δt · fréquence audio · message")
-        self.hauteur_fenetre = self.zone.maximumHeight()
-        self.hauteur_apercu = 4 * self.zone.fontMetrics().lineSpacing() + 12
-        self.zone.setMaximumHeight(self.hauteur_apercu)
+        # hauteur dans la colonne ; module agrandi par l'icône de sa barre de titre : toute la fenêtre
+        hauteur = 10 * self.zone.fontMetrics().lineSpacing() + 12       # 10 messages
+        self.zone.setMinimumHeight(hauteur)
+        self.zone.setMaximumHeight(hauteur)
         layout.addWidget(self.zone, 1)
         self.etat = QLabel()
         self.etat.setWordWrap(True)
         layout.addWidget(self.etat)
-        self.dialogue = QDialog(panneau, Qt.WindowType.Window)
-        self.dialogue.setWindowTitle("Décodeur FT8 / FT4 / FT2 — SDR Modulaire")
-        self.dialogue.resize(850, 420)
-        self.disposition_dialogue = QVBoxLayout(self.dialogue)
-        self.dialogue.finished.connect(self._ranger)
-        self.reduire.clicked.connect(self.dialogue.close)
         self.minuterie = QTimer(panneau, interval=250, timeout=self._rafraichir)
         self.minuterie.start()
         self._rafraichir()
@@ -301,28 +289,11 @@ class DecodeurFT(Module):
             self.ctx.regler_frequence(f)
             self._suivre_vfo()
 
-    def agrandir(self) -> None:
-        self.disposition.removeWidget(self.contenu)
-        self.disposition_dialogue.addWidget(self.contenu)
-        self.zone.setMaximumHeight(self.hauteur_fenetre)
-        self.zone.setFont(QFont("DejaVu Sans Mono", 14))
-        self.ouvrir.hide()
-        self.reduire.show()
-        self.dialogue.show()
-        self.contenu.show()
-        self.reduire.setFocus()
-
-    def _ranger(self) -> None:
-        self.disposition_dialogue.removeWidget(self.contenu)
-        self.disposition.addWidget(self.contenu)
-        self.contenu.show()
-        self.zone.setMaximumHeight(self.hauteur_apercu)
-        self.zone.setFont(QFont("DejaVu Sans Mono", 10))
-        self.reduire.hide()
-        self.ouvrir.show()
-
     def _rafraichir(self) -> None:
         self._suivre_vfo()
+        taille = 12 if isinstance(self.zone.window(), QDockWidget) else 10      # plus gros dans sa fenêtre
+        if self.zone.font().pointSize() != taille:
+            self.zone.setFont(QFont("DejaVu Sans Mono", taille))
         while True:
             try:
                 reglage, lignes, bilan = self.resultats.get_nowait()
@@ -352,4 +323,3 @@ class DecodeurFT(Module):
         self.fin.set()
         if hasattr(self, "minuterie"):
             self.minuterie.stop()
-            self.dialogue.close()

@@ -4,6 +4,7 @@ python3 -m tests.test_decodeur_cw
 """
 
 import importlib.util
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,6 +22,7 @@ MORSE = {
     "5": ".....", "6": "-....", "7": "--...", "8": "---..", "9": "----.", "/": "-..-.", "?": "..--..",
 }
 TEXTE = "CQ CQ DE F4HXN F4HXN JN33KW PSE K"
+DONNEES = Path(tempfile.mkdtemp(prefix="sdrmod-cw-"))
 AGC_ACTIF = True        # comme en usage normal
 FICHIER = Path(__file__).resolve().parent.parent / "modules-a-telecharger" / "decodeur_cw.py"
 
@@ -61,7 +63,7 @@ class Ctx:
     def mode(self): return "CW"
     def frequence(self): return 7_020_000.0
     def regler_mode(self, m): pass
-    def dossier_donnees(self, nom): return Path("/tmp")
+    def dossier_donnees(self, nom): return DONNEES
 
 
 def essai(wpm, snr_db, rng):
@@ -80,6 +82,7 @@ def essai(wpm, snr_db, rng):
     module._abonnements = []
     module.ctx = Ctx(bus)
     module.demarrer()
+    module.choisir_moteur("integre")         # DeepCW, s'il est installé : tests/test_deepcw.py
 
     # manipulation à basse cadence puis suréchantillonnée (porteuse au décalage du VFO)
     fs_env = 8000

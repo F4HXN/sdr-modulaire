@@ -4,7 +4,7 @@
 import { Chaine, FFT, octetsVersIQ, TAUX, MODES, LARGEURS, TAUX_AUDIO } from "./dsp.js?v=20261122-cw";
 import { CleRtlSdr } from "./rtlsdr.js?v=20261211-faq";
 import { SourceSimulation } from "./simulation.js?v=20261122-niveau";
-import { MODULES } from "./modules.js?v=20261211-defile-tg2";
+import { MODULES, CorrectionPPM } from "./modules.js?v=20261219-rtty-multi";
 
 const $ = s => document.querySelector(s);
 const PAS = [1, 10, 100, 1000, 2500, 5000, 6250, 8330, 10000, 12500, 25000, 100000, 1000000];
@@ -38,7 +38,7 @@ const largeur = () => R.largeurs[R.mode] || LARGEURS[demodulation(R.mode)];
 const abonnes = { niveau: new Set(), audio: new Set(), iq: new Set(), vfo: new Set(), fm: new Set() };
 function publier(sujet, ...args) {
   for (const f of [...abonnes[sujet]]) {
-    try { f(...args); } catch (e) { console.error(e); const m = f.module; if (m) { retirerModule(m.nom); statut(`Module « ${m.nom} » retiré après une erreur : ${e.message}`); } }
+    try { f(...args); } catch (e) { console.error(e); const m = f.module; if (m === outilPpm) { fermerOutilPpm(); statut(`Mesure de l'erreur de la clé arrêtée après une erreur : ${e.message}`); } else if (m) { retirerModule(m.nom); statut(`Module « ${m.nom} » retiré après une erreur : ${e.message}`); } }
   }
 }
 
@@ -147,6 +147,7 @@ async function demarrer(type, usb = null, objet = null) {
     if (source.reglerGain && R.gain !== null) await source.reglerGain(R.gain);
   } catch (e) {
     const cle = type === "cle" && source;
+    if (cle?.tuner) signalerPresence({ ev: "refus", t: cle.tuner, k: typeCle(cle) });   // tuner non géré
     source = null; majEtat();
     if (e.name === "NotFoundError") statut("Aucune clé choisie.");
     else erreur(cle ? `✗ La clé n'a pas pu être ouverte : ${e.message}` : e.message);
@@ -170,6 +171,7 @@ async function demarrer(type, usb = null, objet = null) {
     source.demarrerLecture(Math.ceil((bloc * 2) / 512) * 512, traiterBloc);
   }
   afficherMateriel(); majEtat(); majVfo();
+  if (source instanceof CleRtlSdr) signalerPresence({ ev: "branche" });
 }
 
 async function arreter() {
@@ -1096,7 +1098,7 @@ function activerModule(nom) {
     }
     actifs.set(nom, m);
   } catch (e) { console.error(e); erreur(`Le module « ${nom} » n'a pas pu démarrer : ${e.message}`); for (const [s, f] of m._abos) abonnes[s].delete(f); sonCoupe.delete(m); }
-  R.modules = [...actifs.keys()]; listeModules();
+  R.modules = [...actifs.keys()]; listeModules(); presenceBientot();
   if (annoncesAutomatiques() && actifs.has(nom)) {
     annoncerModule(nom, "active");
     if (panneau) annoncerDonnees(panneau);
@@ -1158,7 +1160,7 @@ function retirerModule(nom) {
   sonCoupe.delete(m);
   if (lectureAnnonce?.type === "donnees" && m._boite?.contains(lectureAnnonce.panneau)) interrompreAnnonce();
   m._boite?.remove(); actifs.delete(nom);
-  R.modules = [...actifs.keys()]; listeModules();
+  R.modules = [...actifs.keys()]; listeModules(); presenceBientot();
   if (annoncesAutomatiques()) annoncerModule(nom, "ferme");
 }
 // La liste est mise à jour sur place (jamais remplacée) : elle garde le focus, et le navigateur ne défile pas.
@@ -1184,6 +1186,29 @@ function listeModules() {
   choix.value = "";
 }
 
+// ---------------------------------------------------------------- mesure de la correction ppm (menu de gauche)
+// L'ancien module « Correction PPM » vit dans le volet repliable sous le champ « Correction ppm » : il ne tourne
+// (abonné aux IQ) que pendant que le volet est ouvert ; le fermer arrête aussi un test 4G et rétablit les réglages.
+let outilPpm = null;
+function ouvrirOutilPpm() {
+  if (outilPpm) return;
+  const m = new CorrectionPPM(); m.nom = CorrectionPPM.nom; m._abos = []; m.ctx = contexte(m);
+  try {
+    m.demarrer(); $("#ppm-mesure").replaceChildren(m.creerPanneau()); outilPpm = m;
+    $("#ppm-mesure").scrollIntoView({ block: "nearest", behavior: "smooth" });   // en bas de la colonne : on le montre
+  }
+  catch (e) { console.error(e); for (const [s, f] of m._abos) abonnes[s].delete(f); erreur(`Mesure de l'erreur de la clé impossible : ${e.message}`); $("#ppm-outil").open = false; }
+}
+function fermerOutilPpm() {
+  const m = outilPpm; if (!m) return;
+  outilPpm = null;
+  for (const [s, f] of m._abos) abonnes[s].delete(f);
+  try { m.arreter(); } catch (e) { console.error(e); }
+  $("#ppm-mesure").replaceChildren();
+  $("#ppm-outil").open = false;
+}
+$("#ppm-outil").addEventListener("toggle", e => e.target.open ? ouvrirOutilPpm() : fermerOutilPpm());
+
 // ---------------------------------------------------------------- démarrage de la page
 const compatible = "usb" in navigator;
 $("#b-cle").disabled = !compatible;
@@ -1196,16 +1221,36 @@ modulesRemis = true;
 if ($(".menu-voix")?.getAttribute("aria-pressed") === "true") reglerSynthese(true);
 requestAnimationFrame(dessiner);
 // Présence : toutes les 30 s, un numéro tiré au hasard à l'ouverture de la page (gardé en mémoire,
-// rien n'est stocké dans le navigateur) et si une clé est en réception. Sert seulement à compter
-// les utilisateurs de SDR Web en ce moment (stats/presence.py du serveur, page /visites/).
-const PRESENCE = crypto.getRandomValues(new Uint32Array(2)).reduce((s, x) => s + x.toString(36).padStart(7, "0"), "");
-const presence = (fin = false) => {
-  const cle = source instanceof CleRtlSdr ? 1 : 0;
-  const url = `/sdr-web/presence?s=${PRESENCE}&cle=${cle}${fin ? "&fin=1" : ""}`;
+// rien n'est stocké dans le navigateur), si une clé est en réception, son tuner et son type (identifiant
+// USB, fabricant et produit, jamais le numéro de série) et les modules ouverts. Un signal part aussi tout
+// de suite quand une clé est ouverte (ev=branche) ou refusée faute de tuner géré (ev=refus).
+// Sert seulement aux statistiques anonymes de SDR Web (stats/presence.py du serveur, page /visites/sdr-web.html).
+function typeCle(s) {
+  const u = s?.usb; if (!u) return "";
+  const id = [u.vendorId, u.productId].map(n => n.toString(16).padStart(4, "0")).join(":");
+  return `${id} ${s.fabricant ?? u.manufacturerName ?? ""} ${s.modele ?? u.productName ?? ""}`.replace(/\s+/g, " ").trim().slice(0, 80);
+}
+function signalerPresence({ fin = false, ev = "", t = null, k = null } = {}) {
+  signalerPresence.id ??= crypto.getRandomValues(new Uint32Array(2)).reduce((s, x) => s + x.toString(36).padStart(7, "0"), "");
+  const enCle = source instanceof CleRtlSdr;
+  const p = new URLSearchParams({ s: signalerPresence.id, cle: enCle ? 1 : 0 });
+  if (fin) p.set("fin", 1);
+  const tuner = t ?? (enCle ? source.tuner : "");
+  if (tuner) p.set("t", tuner);
+  const type = k ?? (enCle ? typeCle(source) : "");
+  if (type) p.set("k", type);
+  if (R.modules?.length) p.set("m", R.modules.join("|").slice(0, 600));
+  if (ev) p.set("ev", ev);
+  const url = "/sdr-web/presence?" + p.toString().replace(/\+/g, "%20");
   if (fin) navigator.sendBeacon?.(url); else fetch(url, { cache: "no-store", keepalive: true }).catch(() => {});
-};
-presence(); setInterval(presence, 30000);
-addEventListener("pagehide", () => presence(true));
+}
+let attentePresence = null;
+function presenceBientot() {      // après un changement de modules (regroupe les changements rapprochés)
+  if (restauration) return;
+  clearTimeout(attentePresence); attentePresence = setTimeout(() => signalerPresence(), 3000);
+}
+signalerPresence(); setInterval(signalerPresence, 30000);
+addEventListener("pagehide", () => signalerPresence({ fin: true }));
 navigator.usb?.addEventListener("disconnect", e => { if (source?.usb === e.device) { erreur("La clé a été débranchée."); source = null; majEtat(); } });
 
 // ---------------------------------------------------------------- diagnostic joint au signalement

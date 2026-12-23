@@ -27,6 +27,11 @@ DOSSIERS_MODULES = [
     DOSSIER_CONFIG / "modules",
 ]
 
+# Anciens modules devenus des fonctions de l'application : une copie restée dans le dossier des modules
+# est ignorée, et le catalogue de rtl-sdr.fr ne les propose plus (dialogue_ajout_modules.py).
+NOMS_INTEGRES = {"Correction PPM"}                 # dans le panneau Réglages depuis le 12/12/2026
+FICHIERS_INTEGRES = {"correction_ppm.py"}
+
 
 class Contexte:
     """Ce que le récepteur met à disposition des modules."""
@@ -34,6 +39,20 @@ class Contexte:
     def __init__(self, bus: "Bus", fenetre) -> None:
         self.bus = bus
         self._fenetre = fenetre
+
+    def en_marche(self) -> bool:
+        """Vrai si la réception tourne (bouton Démarrer)."""
+        return bool(self._fenetre.moteur.actif)
+
+    def demarrer_reception(self) -> bool:
+        """Démarre la source choisie si elle est arrêtée. Thread de l'interface uniquement."""
+        if not self._fenetre.moteur.actif:
+            self._fenetre.demarrer()
+        return bool(self._fenetre.moteur.actif)
+
+    def source_son(self) -> bool:
+        """Vrai si la source en marche donne du son déjà démodulé (son du PC, son réseau…), sans IQ."""
+        return bool(self._fenetre.moteur.source_audio)
 
     def frequence(self) -> float:
         return self._fenetre.reglages.frequence
@@ -160,7 +179,7 @@ class GestionnaireModules:
             if not dossier.is_dir():
                 continue
             for chemin in sorted(dossier.glob("*.py")):
-                if not chemin.name.startswith("_"):
+                if not chemin.name.startswith("_") and chemin.name not in FICHIERS_INTEGRES:
                     self._charger_fichier(chemin)
 
     def _charger_fichier(self, chemin: Path) -> list[str]:
@@ -176,7 +195,8 @@ class GestionnaireModules:
             return []
         noms = []
         for _, obj in inspect.getmembers(mod, inspect.isclass):
-            if issubclass(obj, Module) and obj is not Module and obj.__module__ == nom_py and obj.nom:
+            if (issubclass(obj, Module) and obj is not Module and obj.__module__ == nom_py and obj.nom
+                    and obj.nom not in NOMS_INTEGRES):
                 self.classes[obj.nom] = (obj, chemin)
                 noms.append(obj.nom)
         return noms

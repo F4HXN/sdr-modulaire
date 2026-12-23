@@ -317,6 +317,7 @@ class Memoires(Module):
     # ------------------------------------------------------------ interface
     def creer_widget(self) -> QWidget:
         w = self.widget = QWidget()
+        w.setProperty("plein_ecran", True)                      # le tableau profite de tout l'écran
         w.setMinimumWidth(340)                                  # assez pour lire les noms
         lay = QVBoxLayout(w)
         filtres = QHBoxLayout()

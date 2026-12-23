@@ -4,11 +4,20 @@
 // de Hann d'un bit, calculés seulement aux instants gardés, 1 kHz) → enveloppes → décision avec
 // correction automatique du seuil (ATC « optimale ») → front du bit de départ, moyenne sur le milieu
 // de chaque bit, contrôle du bit d'arrêt → Baudot ITA2 (lettres / chiffres). Aucune dépendance.
+// Contrôle d'alternance : texte affiché seulement si mark et space dominent tour à tour.
+// Multicanal : jusqu'à 12 émissions décodées en même temps, une ligne chacune.
 
 export const TAUX = 8000;                 // taux de travail (Hz)
 const DECIM_BIT = 8, TAUX_BIT = TAUX / DECIM_BIT;
 export const N_FFT = 8192;                // spectre : ~1 s, 0,98 Hz par case
 export const F_MIN = 200, F_MAX = 3400;   // plage de recherche des tonalités (Hz audio)
+const ALT_TAU = 1000;                     // alternance : moyenne sur ~1 s (échantillons à 1 kHz)
+const ALT_RAPPORT = 2;                    // une tonalité « domine » si son amplitude est 2 fois l'autre
+const ALT_TOTAL = 0.55, ALT_CHACUNE = 0.05;
+const ALT_BASCULES = 6;                   // passages mark ↔ space par seconde, au moins (RTTY : 12 à 40)
+export const MAX_CANAUX = 12;
+const OUBLI_CANAL = 20;                   // s sans alternance avant de retirer une ligne
+const ESSAI_CANAL = 5;                    // s pour qu'une paire trouvée dans le spectre montre une alternance
 
 // Réglages proposés : nom, bauds, shift (Hz)
 export const REGLAGES = [
@@ -126,6 +135,7 @@ export class DecodeurRTTY {
     this.snr = null;             // dB, signal sur bruit dans la bande des tonalités
     this.caracteres = 0;
     this.erreurs = 0;            // bits d'arrêt manqués
+    this.alternance = false;     // mark et space dominent tour à tour (vrai signal RTTY)
     this.specBuf = new Float64Array(N_FFT); this.specN = 0; this.dernierAfc = 0;
     this.aReconstruire = true;
   }
@@ -140,6 +150,7 @@ export class DecodeurRTTY {
     this.resteBit = 0;
     this.spb = TAUX_BIT / this.bauds;                 // échantillons par bit à 1 kHz
     this.env = [0, 0]; this.bruit = [0, 0]; this.amorce = false;
+    this.dom = [0, 0]; this.nDom = 0; this.bascules = 0; this.cote = -1; this.alternance = false;
     this.v = []; this.base = 0; this.pos = 1;
   }
 
@@ -149,6 +160,7 @@ export class DecodeurRTTY {
     return haut ? [this.centre + d, this.centre - d] : [this.centre - d, this.centre + d];
   }
 
+  /** Décode un bloc ; rend le même audio ramené à 8 kHz (pour la réception multicanal). */
   traiter(audio, taux) {
     if (taux !== this.tauxEntree) {
       this.tauxEntree = taux; this.facteur = Math.max(1, Math.round(taux / TAUX));
@@ -168,6 +180,7 @@ export class DecodeurRTTY {
       x = sortie;
     }
     if (x.length) { this.majSpectre(x); this.demoduler(x); }
+    return x;
   }
 
   majSpectre(x) {
@@ -227,14 +240,43 @@ export class DecodeurRTTY {
     for (let k = lo; k < hi; k++) { const s = Math.min(lisse[k - d], lisse[k + d]); if (s > max) { max = s; meilleur = k; } }
     const bruit = mediane(lisse.subarray(Math.floor(F_MIN / hz), Math.floor(F_MAX / hz)));
     if (max < 4 * bruit) return null;                    // 6 dB
-    // affinage : barycentre de chaque tonalité (± ½ vitesse), au-dessus du bruit
-    const demi = Math.max(2, Math.round(0.5 * this.bauds / hz)), milieux = [];
-    for (const c of [meilleur - d, meilleur + d]) {
+    return this.affiner(lin, meilleur, d, bruit);
+  }
+
+  /** Barycentre de chaque tonalité (± ½ vitesse), au-dessus du bruit → milieu de la paire (Hz). */
+  affiner(lin, k, d, bruit) {
+    const hz = TAUX / N_FFT, demi = Math.max(2, Math.round(0.5 * this.bauds / hz)), milieux = [];
+    for (const c of [k - d, k + d]) {
       let sp = 0, sjp = 0;
       for (let j = c - demi; j <= c + demi; j++) { const p = Math.max(lin[j] - bruit / Math.LN2, 0); sp += p; sjp += j * p; }
       milieux.push(sp > 0 ? sjp / sp : c);
     }
     return 0.5 * (milieux[0] + milieux[1]) * hz;
+  }
+
+  /** Milieux (Hz) des paires au bon écart qui dépassent nettement le bruit, de la plus forte à la plus
+   *  faible, séparées d'au moins max(vitesse, shift / 2). */
+  chercherTous(n = MAX_CANAUX) {
+    if (!this.spectre) return [];
+    const hz = TAUX / N_FFT, lin = this.lineaire(), N = lin.length;
+    const lisse = new Float64Array(N);
+    for (let k = 0; k < N; k++) { let s = 0; for (let q = -4; q <= 4; q++) if (k + q >= 0 && k + q < N) s += lin[k + q]; lisse[k] = s / 9; }
+    const d = Math.round(this.shift / 2 / hz), lo = Math.floor(F_MIN / hz) + d, hi = Math.floor(F_MAX / hz) - d;
+    if (hi <= lo + 2) return [];
+    const score = k => Math.min(lisse[k - d], lisse[k + d]);
+    const bruit = mediane(lisse.subarray(Math.floor(F_MIN / hz), Math.floor(F_MAX / hz)));
+    const pics = [];
+    for (let k = lo + 1; k < hi - 1; k++) {
+      const s = score(k);
+      if (s >= 4 * bruit && s >= score(k - 1) && s > score(k + 1)) pics.push([s, k]);
+    }
+    pics.sort((a, b) => b[0] - a[0]);
+    const ecart = Math.max(this.bauds, this.shift / 2), trouves = [];
+    for (const [, k] of pics) {
+      const f = this.affiner(lin, k, d, bruit);
+      if (trouves.every(g => Math.abs(f - g) >= ecart)) { trouves.push(f); if (trouves.length === n) break; }
+    }
+    return trouves;
   }
 
   demoduler(x) {
@@ -247,8 +289,16 @@ export class DecodeurRTTY {
 
   /** ATC « optimale » : crête et plancher suivis pour chaque tonalité, décision pondérée. */
   decider(am, as) {
-    const spb = this.spb, att = spb / 4, desc = spb * 16, plancher = spb * 48, env = this.env, bruit = this.bruit;
+    const spb = this.spb, att = spb / 4, desc = spb * 16, plancher = spb * 48, env = this.env, bruit = this.bruit, dom = this.dom;
     for (let i = 0; i < am.length; i++) {
+      this.nDom = Math.min(this.nDom + 1, ALT_TAU);
+      const mDom = am[i] > ALT_RAPPORT * as[i], sDom = as[i] > ALT_RAPPORT * am[i];
+      dom[0] += (mDom - dom[0]) / this.nDom;
+      dom[1] += (sDom - dom[1]) / this.nDom;
+      const cote = mDom ? 0 : sDom ? 1 : -1;
+      const bascule = cote >= 0 && this.cote >= 0 && cote !== this.cote;
+      this.bascules += (bascule - this.bascules) / this.nDom;
+      if (cote >= 0) this.cote = cote;
       const a2 = [am[i], as[i]];
       for (let j = 0; j < 2; j++) {
         const a = a2[j];
@@ -262,6 +312,8 @@ export class DecodeurRTTY {
       const em = env[0] - bruit[0], es = env[1] - bruit[1];
       this.v.push(mc * em - sc * es - 0.25 * (em * em - es * es));
     }
+    this.alternance = this.nDom >= ALT_TAU * 0.3 && dom[0] + dom[1] > ALT_TOTAL
+      && Math.min(dom[0], dom[1]) > ALT_CHACUNE && this.bascules * TAUX_BIT >= ALT_BASCULES;
   }
 
   /** Décision moyennée sur la moitié centrale du bit (indice absolu). */
@@ -288,7 +340,7 @@ export class DecodeurRTTY {
       let code = 0;
       for (let k = 1; k < 6; k++) if (this.moyenne(t0 + (k + 0.5) * spb) > 0) code |= 1 << (k - 1);
       if (this.moyenne(t0 + 6.5 * spb) <= 0) { this.erreurs++; this.pos = i + 1; continue; }   // arrêt manqué
-      if (this.snr !== null && this.snr >= this.seuilDb) {
+      if (this.alternance && this.snr !== null && this.snr >= this.seuilDb) {
         const c = this.baudot.car(code);
         if (c) { this.texte.push(c); this.caracteres++; }
       }
@@ -299,4 +351,64 @@ export class DecodeurRTTY {
   }
 
   lireTexte() { return this.texte.splice(0).join(""); }
+}
+
+/** Une ligne de la réception multicanal : un décodeur calé sur une paire de tonalités. */
+class Canal {
+  constructor(centre, modele) {
+    this.decodeur = new DecodeurRTTY(centre, modele.bauds, modele.shift);
+    for (const cle of ["markHaut", "inverse", "usos", "seuilDb"]) this.decodeur[cle] = modele[cle];
+    this.texte = ""; this.muet = 0; this.age = 0;
+    this.vu = false;              // alternance et vrais caractères vus : la ligne s'affiche
+  }
+  get centre() { return this.decodeur.centre; }
+  get actif() { const d = this.decodeur; return d.alternance && d.snr !== null && d.snr >= d.seuilDb; }
+}
+
+/** Jusqu'à MAX_CANAUX émissions RTTY décodées en même temps (audio à 8 kHz), comme Multicanal du module. */
+export class Multicanal {
+  constructor(principal) { this.principal = principal; this.canaux = []; this.n = 0; this.reglages = null; }
+
+  cle() { const p = this.principal; return [p.bauds, p.shift, p.markHaut, p.inverse, p.usos, p.seuilDb]; }
+
+  vider() { this.canaux = []; }
+
+  traiter(x) {
+    if (!x.length) return;
+    const cle = this.cle();
+    if (!this.reglages || cle.some((v, i) => v !== this.reglages[i])) {
+      if (this.reglages && (cle[0] !== this.reglages[0] || cle[1] !== this.reglages[1])) this.canaux = [];
+      else for (const c of this.canaux) c.decodeur.regler({ markHaut: cle[2], inverse: cle[3], usos: cle[4], seuilDb: cle[5] });
+      this.reglages = cle;
+    }
+    const duree = x.length / TAUX;
+    for (const c of this.canaux) {
+      const d = c.decodeur;
+      d.traiter(x, TAUX);
+      c.texte = (c.texte + d.lireTexte()).slice(-400);
+      c.muet = d.alternance ? 0 : c.muet + duree;
+      c.age += duree;
+      c.vu ||= d.alternance && d.caracteres >= 4 && d.caracteres > d.erreurs;
+    }
+    this.n += x.length;
+    if (this.n >= TAUX) { this.n = 0; this.balayer(); }   // une recherche par seconde
+  }
+
+  balayer() {
+    const p = this.principal, ecart = Math.max(p.bauds, p.shift / 2), garde = [];
+    const ordre = [...this.canaux].sort((a, b) => (a.vu === b.vu ? 0 : a.vu ? -1 : 1) || b.texte.length - a.texte.length || a.muet - b.muet);
+    for (const c of ordre) {
+      const essaiRate = !c.vu && c.age > ESSAI_CANAL;
+      if (!essaiRate && c.muet < OUBLI_CANAL && garde.every(g => Math.abs(c.centre - g.centre) >= ecart)) garde.push(c);
+    }
+    this.canaux = garde;
+    for (const f of p.chercherTous()) {
+      if (this.canaux.length >= 2 * MAX_CANAUX) break;   // lignes affichées + paires à l'essai
+      if (this.canaux.every(c => Math.abs(f - c.centre) >= ecart)) this.canaux.push(new Canal(f, p));
+    }
+    this.canaux.sort((a, b) => a.centre - b.centre);
+  }
+
+  /** [centre Hz, actif, texte] de chaque ligne, de la plus grave à la plus aiguë. */
+  lignes() { return this.canaux.filter(c => c.vu).slice(0, MAX_CANAUX).map(c => [c.centre, c.actif, c.texte]); }
 }

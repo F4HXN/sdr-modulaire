@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: MIT
 """Correction PPM pour SDR Modulaire : mesure l'erreur de fréquence de la clé et la corrige.
 
+Intégrée à l'application depuis le 12/12/2026 (ce n'est plus un module à télécharger) : le panneau
+Réglages l'affiche en bas, cadre « Erreur de la clé », dans « Mesurer l'erreur de la clé » ; la mesure ne
+tourne (abonnée aux IQ) que pendant que ce volet est ouvert (fenetre.py : _basculer_mesure_ppm).
+
 Deux méthodes :
   - Sur la fréquence écoutée : l'écart d'un émetteur dont la fréquence est connue (relais,
     balise, hotspot bien réglé), mesuré en continu sur le signal reçu (fréquence moyenne du
@@ -25,11 +29,11 @@ import time
 
 import numpy as np
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import (QGroupBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout,
+from PySide6.QtWidgets import (QGroupBox, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget)
 
-from sdrmod.dsp import Decimateur, NCO, plan_decimation
-from sdrmod.modules import Module
+from .dsp import Decimateur, NCO, plan_decimation
+from .modules import Module
 
 # ======================================================================= test 4G
 FS = 1_920_000                          # 128 échantillons = 1/15000 s
@@ -114,6 +118,27 @@ def fmt(x: float, d: int = 2) -> str:
 TAUX = 48_000
 
 
+class LibelleHaut(QLabel):
+    """Texte sur plusieurs lignes qui réserve toujours toute sa hauteur (Qt la sous-estime dans des
+    cadres imbriqués, et la dernière ligne était coupée)."""
+
+    def __init__(self, texte: str = "") -> None:
+        super().__init__(texte)
+        self.setWordWrap(True)
+
+    def _caler(self) -> None:
+        self.setMinimumHeight(max(0, self.heightForWidth(self.width())) if self.text() else 0)
+
+    def setText(self, texte: str) -> None:
+        if texte != self.text():
+            super().setText(texte)
+            self._caler()
+
+    def resizeEvent(self, evenement) -> None:
+        super().resizeEvent(evenement)
+        self._caler()
+
+
 class CorrectionPPM(Module):
     nom = "Correction PPM"
     description = ("Mesure l'erreur de fréquence de la clé et la corrige : sur un émetteur à la fréquence "
@@ -131,6 +156,7 @@ class CorrectionPPM(Module):
         self.test: dict | None = None
         self.capture: dict | None = None
         self.resultat_4g: float | None = None
+        self.minuterie: QTimer | None = None
         self._actif = True
         self._fil = threading.Thread(target=self._boucle, name="correction-ppm", daemon=True)
         self._fil.start()
@@ -139,12 +165,15 @@ class CorrectionPPM(Module):
 
     def arreter(self) -> None:
         self._actif = False
+        if self.minuterie is not None:      # le widget est détruit plus tard : plus rien après l'arrêt
+            self.minuterie.stop()
         if self.test is not None:
             self._restaurer()
         try:
             self.blocs.put_nowait(None)
         except queue.Full:
             pass
+        self._fil.join(1.0)                 # calcul en cours terminé avant de libérer le module
 
     # ------------------------------------------------------------- fils
     def _sur_vfo(self, f: float, _mode: str) -> None:
@@ -242,14 +271,12 @@ class CorrectionPPM(Module):
 
         g1 = QGroupBox("Sur la fréquence écoutée")
         l1 = QVBoxLayout(g1)
-        aide = QLabel("Accordez sur un émetteur dont la fréquence est connue (relais, balise, hotspot "
-                      "bien réglé) : l'écart se mesure pendant qu'il émet.")
-        aide.setWordWrap(True)
+        aide = LibelleHaut("Accordez sur un émetteur dont la fréquence est connue (relais, balise, hotspot "
+                           "bien réglé) : l'écart se mesure pendant qu'il émet.")
         aide.setStyleSheet("color: gray")
         l1.addWidget(aide)
         h1 = QHBoxLayout()
-        self.l_ecart = QLabel("—")
-        self.l_ecart.setWordWrap(True)
+        self.l_ecart = LibelleHaut("—")
         h1.addWidget(self.l_ecart, 1)
         self.b_corr = QPushButton("Corriger")
         self.b_corr.clicked.connect(self._corriger)
@@ -271,8 +298,7 @@ class CorrectionPPM(Module):
         h2.addWidget(self.b_app)
         h2.addStretch(1)
         l2.addLayout(h2)
-        self.l_test = QLabel("")
-        self.l_test.setWordWrap(True)
+        self.l_test = LibelleHaut()
         l2.addWidget(self.l_test)
         lay.addWidget(g2)
 
@@ -415,6 +441,19 @@ class CorrectionPPM(Module):
         t = self.test
         lignes = list(t["lignes"]) if t else []
         self.l_test.setText("\n".join(lignes[-6:] + ([en_cours] if en_cours else [])))
+        self._montrer_test()
+
+    def _montrer_test(self) -> None:
+        """Fait défiler le panneau jusqu'à la dernière ligne du test, une fois la place refaite."""
+        w = self.l_test
+
+        def defiler():
+            p = w.parentWidget()
+            while p is not None and not isinstance(p, QScrollArea):
+                p = p.parentWidget()
+            if p is not None and w.isVisible():
+                p.ensureVisible(0, w.mapTo(p.widget(), w.rect().bottomLeft()).y(), 0, 40)
+        QTimer.singleShot(80, w, defiler)
 
     def _finir(self) -> None:
         t = self.test
@@ -433,6 +472,7 @@ class CorrectionPPM(Module):
             lignes.append("Aucune 4G reçue assez fort : antenne, gain, ou clé qui ne couvre pas 700–800 MHz.")
         self._restaurer()
         self.l_test.setText("\n".join(lignes[-8:]))
+        self._montrer_test()
 
     def _restaurer(self, message: str = "") -> None:
         t, self.test, self.capture = self.test, None, None
