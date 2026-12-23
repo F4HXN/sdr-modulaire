@@ -46,6 +46,12 @@ AIDE_MODULES = {
     "Décodeur RTTY": ("Télétype : textes des radioamateurs et bulletins météo.", [
         "Choisis un préréglage, puis clique sur <b>Accorder</b>.", "Texte illisible ? Essaie <b>Inverser</b>.",
         "<b>Réception multicanal</b> décode plusieurs émissions à la fois."], ""),
+    "Décodeur PSK": ("Textes tapés au clavier par les radioamateurs, en PSK31.", [
+        "Choisis une fréquence dans <b>Prérégler une fréquence…</b> : le récepteur se règle seul en USB.",
+        "Laisse <b>BPSK31</b>, de loin le plus courant.", "Le texte de l'émission la plus nette s'affiche en bas. "
+        "Pour en suivre une autre, clique sur sa <b>ligne</b> ou sur le <b>spectre</b>.",
+        "<b>Accord auto</b> cherche une autre émission quand la tienne s'arrête."],
+        "Ondes courtes : clé ou convertisseur qui les reçoit. Le 20 m (14,070 MHz) est le plus actif en journée."),
     "Décodeur POCSAG": ("Messages des bipeurs (radiomessagerie).", [
         "Accorde-toi sur la fréquence du réseau.", "La vitesse est reconnue toute seule."], ""),
     "Décodeur SSTV": ("Reçoit des images envoyées par radio.", [

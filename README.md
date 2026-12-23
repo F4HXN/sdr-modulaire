@@ -81,6 +81,7 @@ Fournis avec l'application :
 | Décodeur FT8 / FT4 / FT2 | messages des radioamateurs | WSJT-X (`jt9`) ; Improved 3.1 pour le FT2 |
 | Décodeur WSPR | balises de faible puissance, cycles de 2 minutes | WSJT-X (`wsprd`) |
 | Décodeur RTTY | télétype, jusqu'à 12 émissions à la fois | |
+| Décodeur PSK | PSK31 et modes voisins (BPSK31 à 500, QPSK31), jusqu'à 12 émissions à la fois | |
 | Décodeur CW | morse par réseau de neurones ; moteur DeepCW en option | `outils/deepcw/installer.sh` pour DeepCW |
 | Décodeur SSTV | images de l'ISS et des radioamateurs, galerie | |
 | Fax météo (WEFAX) | cartes météo en ondes courtes | |

@@ -114,6 +114,9 @@ s'affiche à côté de la fréquence.
 - **Décodeur RTTY** : télétype Baudot depuis l'audio USB ou LSB (45,45 Bd / 170 Hz des radioamateurs, 50 Bd / 450 ou 85 Hz du
   DWD). Filtres adaptés, seuil suivi séparément sur chaque tonalité, contrôle d'alternance contre le texte au hasard.
   Réception multicanal : jusqu'à 12 émissions, une ligne chacune. Aussi dans SDR Web (`web/rtty.js`).
+- **Décodeur PSK** : BPSK31, 63, 125, 250, 500 et QPSK31 depuis l'audio USB ou LSB. Horloge des symboles prise sur les creux
+  d'énergie, phase différentielle, Viterbi en QPSK, Varicode ; texte seulement si la phase est cohérente. Une recherche toutes les
+  1,5 s trouve les émissions entre 200 et 3 000 Hz : jusqu'à 12 lignes, et accord automatique sur la plus nette. Aussi dans SDR Web.
 - **Décodeur POCSAG** : pagers à 512, 1 200 et 2 400 bauds, débit reconnu sur le préambule, correction BCH(31,21), messages
   numériques et texte. Comparé à `multimon-ng`. Aussi dans SDR Web (`web/pocsag.js`).
 - **Identification des stations (EiBi)** : station, langue et zone cible d'après la fréquence et l'heure UTC. La base est
@@ -131,9 +134,9 @@ s'affiche à côté de la fréquence.
   | `sdr/etat` | `en ligne` ou `hors ligne` (retenu, testament MQTT) |
   | `sdr/recepteur` | `frequence` (Hz), `mode` (retenu) |
   | `sdr/niveau` | `niveau_dbfs`, `maximum_dbfs`, toutes les 10 s au départ |
-  | `sdr/decodage/<module>` | `aprs`, `ais`, `adsb`, `acars`, `pocsag`, `ft`, `wspr`, `cw`, `rtty`, `tonalites`, `sstv`, `capteurs433`, `rds` |
+  | `sdr/decodage/<module>` | `aprs`, `ais`, `adsb`, `acars`, `pocsag`, `ft`, `wspr`, `cw`, `rtty`, `psk`, `tonalites`, `sstv`, `capteurs433`, `rds` |
 
-  CW et RTTY : une ligne par message (4 s de silence, ou 200 caractères). ADS-B : l'état de chaque avion toutes les 10 s.
+  CW, RTTY et PSK : une ligne par message (4 s de silence, ou 200 caractères). ADS-B : l'état de chaque avion toutes les 10 s.
   SSTV : le mode et la taille, sans l'image. Pas de message pour le fax météo.
   Les décodeurs publient sur le bus, sujet `decodage` : un nouveau module qui le fait est envoyé sans rien changer.
   Essais : `tests/test_sortie_mqtt.py` (vrai Mosquitto, par Docker), `tests/test_decodages_bus.py` (12 décodeurs), `tests/test_decodeur_wspr.py`.

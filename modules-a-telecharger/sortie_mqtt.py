@@ -8,7 +8,7 @@ Sujets (préfixe « sdr » au départ), messages en JSON :
     sdr/etat                 « en ligne » ou « hors ligne » (retenu ; « hors ligne » aussi en cas de coupure)
     sdr/recepteur            fréquence (Hz) et mode, à chaque changement (retenu)
     sdr/niveau               niveau moyen et maximal (dBFS) sur la période choisie
-    sdr/decodage/<module>    un message par décodage : aprs, ais, adsb, acars, pocsag, ft, wspr, cw, rtty…
+    sdr/decodage/<module>    un message par décodage : aprs, ais, adsb, acars, pocsag, ft, wspr, cw, rtty, psk…
 
 Les décodeurs publient sur le bus de l'application, sujet « decodage » (nom du module, dictionnaire).
 Client MQTT 3.1.1 compris dans le module (qualité de service 0, TLS au choix) : aucune dépendance en plus.
@@ -39,12 +39,12 @@ REGLAGES = {"hote": "localhost", "port": 1883, "tls": False, "utilisateur": "", 
             "prefixe": "sdr", "periode": 10, "niveau": True, "decodages": True, "connecter": False}
 SUJETS = {"Décodeur APRS": "aprs", "Décodeur AIS (navires)": "ais", "ADS-B (avions)": "adsb", "Décodeur ACARS": "acars",
           "Décodeur POCSAG": "pocsag", "Décodeur FT8 / FT4 / FT2": "ft", "Décodeur WSPR": "wspr", "Décodeur CW": "cw",
-          "Décodeur RTTY": "rtty", "Tonalités CTCSS et DTMF": "tonalites", "Décodeur SSTV": "sstv",
+          "Décodeur RTTY": "rtty", "Décodeur PSK": "psk", "Tonalités CTCSS et DTMF": "tonalites", "Décodeur SSTV": "sstv",
           "Capteurs 433 MHz": "capteurs433", "Stéréo et RDS en FM": "rds"}
 REFUS = {1: "version du protocole refusée", 2: "identifiant refusé", 3: "service indisponible",
          4: "utilisateur ou mot de passe incorrect", 5: "accès refusé, vérifie l'utilisateur et le mot de passe"}
 VIVACITE = 30                 # s : le serveur nous déclare « hors ligne » après 1,5 fois ce silence
-ATTENTE_TEXTE = 4.0           # s sans caractère : fin d'une ligne de CW ou de RTTY
+ATTENTE_TEXTE = 4.0           # s sans caractère : fin d'une ligne de CW, de RTTY ou de PSK
 
 
 # ======================================================================= client MQTT 3.1.1
@@ -242,7 +242,7 @@ class SortieMQTT(Module):
         self.verrou = threading.Lock()
         self.somme, self.nombre, self.maxi = 0.0, 0, -math.inf      # niveau de la période en cours
         self.debut = time.monotonic()
-        self.textes: dict[str, list] = {}                           # CW, RTTY : [texte, dernier caractère, vfo]
+        self.textes: dict[str, list] = {}                           # CW, RTTY, PSK : [texte, dernier caractère, vfo]
         self.decodes = 0
         self.dernier = ""
         self.abonner("niveau", self._sur_niveau)
@@ -295,7 +295,7 @@ class SortieMQTT(Module):
     def _sur_decodage(self, nom: str, donnees: dict) -> None:
         if not self.r["decodages"]:
             return
-        if "morceau" in donnees:                                    # CW, RTTY : regroupés en lignes
+        if "morceau" in donnees:                                    # CW, RTTY, PSK : regroupés en lignes
             with self.verrou:
                 t = self.textes.setdefault(nom, ["", 0.0, self.vfo])
                 t[0] += donnees["morceau"]

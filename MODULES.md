@@ -49,7 +49,7 @@ Les abonnements faits avec `self.abonner()` sont retirés automatiquement au ret
 
 - `audio` : mono, valeurs dans [-1, 1], après AGC et squelch (des zéros quand le squelch est fermé), avant le volume.
 - `iq` : toute la bande reçue (largeur = `taux`, centrée sur `centre`), composante continue retirée. Lourd : ne s'abonner que si nécessaire.
-- `decodage` : publié par les modules décodeurs avec `self.ctx.bus.publier("decodage", self.nom, {...})`. Un nouveau décodeur qui le fait est envoyé tel quel par le module Sortie MQTT. Texte continu (CW, RTTY) : `{"morceau": "…"}`, regroupé en lignes.
+- `decodage` : publié par les modules décodeurs avec `self.ctx.bus.publier("decodage", self.nom, {...})`. Un nouveau décodeur qui le fait est envoyé tel quel par le module Sortie MQTT. Texte continu (CW, RTTY, PSK) : `{"morceau": "…"}`, regroupé en lignes.
 - Modes possibles : `AM`, `NFM`, `WFM`, `USB`, `LSB`, `CW`.
 
 ## Le contexte `self.ctx` : ce que le module peut faire

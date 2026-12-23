@@ -77,6 +77,7 @@ def main():
     def rtty(m, M):
         m.decodeur.lire_texte, lots = (lambda: lots.pop() if lots else ""), ["RYRY"]
     essai("Décodeur RTTY", rtty, {"morceau": "RYRY"})
+    essai("Décodeur PSK", lambda m, M: m.reception._ajouter("CQ DE F4XYZ"), {"morceau": "CQ DE F4XYZ"})
     essai("Tonalités CTCSS et DTMF", lambda m, M: (m._evenement({"type": "ctcss", "ref": 88.5, "norme": 88.5, "f": 88.51, "deviation": 500.0}),
           m._evenement({"type": "ctcss_fin", "ref": 88.5, "norme": 88.5, "f": 88.51, "deviation": 500.0, "duree": 3.0})),
           {"type": "ctcss", "tonalite_hz": 88.5, "duree": 3.0})
