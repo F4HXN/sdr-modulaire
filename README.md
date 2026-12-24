@@ -40,6 +40,7 @@ Elle est construite par `appimage/construire.sh` (Docker) ; licences des composa
 ### Windows 10 et 11 (64 bits)
 
 Télécharge **[SDR-Modulaire-0.1.2-Setup.exe](https://rtl-sdr.fr/telechargements/SDR-Modulaire-0.1.2-Setup.exe)** (106 Mo) et lance-le.
+Il est aussi dans les [Releases GitHub](https://github.com/F4HXN/sdr-modulaire/releases/tag/v0.1.2).
 Tout est dedans : Python, le pilote RTL-SDR Blog, `rtl_433`, `jt9` et `wsprd`, DeepCW. Pas de droits d'administrateur.
 
 - « Éditeur inconnu » : l'installateur n'est pas signé par un certificat payant. **Informations complémentaires → Exécuter quand même**.
