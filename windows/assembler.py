@@ -125,7 +125,16 @@ lic = app / 'licences'
 shutil.copy(source / 'LICENSE', lic / 'SDR-Modulaire.txt')
 for n, p in (('rtl-sdr-blog', blog / 'COPYING'), ('rtl_433', r433 / 'COPYING'), ('libusb', usb / 'COPYING')): shutil.copy(p, lic / f'{n}.txt')
 
-# 6. Installateur.
+# 6. Fichiers Python déjà compilés, par un Python Linux de la même version. Sans eux, le premier démarrage compile
+#    un millier de fichiers que l'antivirus analyse un par un : plus d'une minute. « unchecked » : la date ne compte pas.
+(t / 'pl').mkdir(); run('tar', '-xzf', outils / 'python-linux.tar.gz', '-C', t / 'pl')
+for p in list(app.rglob('__pycache__')): shutil.rmtree(p)
+subprocess.run([t / 'pl/python/bin/python3', '-I', '-W', 'ignore', '-m', 'compileall', '-q', '-j', '4', '--invalidation-mode', 'unchecked-hash',
+                '-s', app, py / 'Lib', lib], stdout=subprocess.DEVNULL)
+pyc = list(app.rglob('*.pyc')); assert len(pyc) > 2000 and all('cpython-314' in p.name for p in pyc), len(pyc)
+print(len(pyc), 'fichiers compilés,', sum(p.stat().st_size for p in pyc) // 10**6, 'Mo')
+
+# 7. Installateur.
 ko = sum(p.stat().st_size for p in app.rglob('*') if p.is_file()) // 1024
 cible = sortie / f'SDR-Modulaire-{version}-Setup.exe'
 run('makensis', '-V2', '-INPUTCHARSET', 'UTF8', f'-DVERSION={version}', f'-DAPP={app}', f'-DTAILLE={ko}', f'-DSORTIE={cible}', ici / 'installeur.nsi')

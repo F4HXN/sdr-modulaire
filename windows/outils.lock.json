@@ -30,5 +30,9 @@
   "wsjtx.exe": {
     "url": "https://sourceforge.net/projects/wsjt-x-improved/files/WS_v3.2.1/WS-3.2.1-win64_261010.exe/download",
     "sha256": "7bc6d6ea9a21423dcda289925b044bd7c61b40c9db76e47e118a8f575bc79cfd"
+  },
+  "python-linux.tar.gz": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "sha256": "af8720bd1e0d71d84f3da6cbf0d8ac93fc1bc381e868f173c880a3f134bd0b19"
   }
 }

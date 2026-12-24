@@ -73,8 +73,8 @@ def poser_deepcw():
 if '--auto-controle' in sys.argv[1:]:
     runpy.run_path(str(app / 'controle.py'), run_name='__main__')
 elif '--preparer' in sys.argv[1:]:
-    # Par l'installateur : tout charger une fois. Python compile ses fichiers et Windows les analyse ici, sous la
-    # barre de progression, et pas au premier démarrage, qui prenait plus d'une minute sans rien afficher.
+    # Par l'installateur : tout charger une fois. L'antivirus analyse les fichiers ici, sous la barre de
+    # progression, et pas au premier démarrage, qui prenait plus d'une minute sans rien afficher.
     os.environ['QT_QPA_PLATFORM'] = 'offscreen'
     from PySide6.QtWidgets import QApplication
     import sdrmod.ui.fenetre                                # noqa: F401
