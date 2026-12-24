@@ -1,6 +1,6 @@
 # SDR Modulaire
 
-Récepteur SDR pour Linux, écrit en Python. Le cœur est réduit (source, spectre, démodulation, son) et tout le reste
+Récepteur SDR pour Linux et Windows, écrit en Python. Le cœur est réduit (source, spectre, démodulation, son) et tout le reste
 est un **module**, ajouté ou retiré pendant l'écoute, sans redémarrer.
 
 ![Fenêtre principale : spectre, S-mètre et mémoires](docs/captures/fenetre-principale.png)
@@ -36,6 +36,18 @@ tous les modules. Pour un PC 64 bits (x86-64) sous Ubuntu 22.04, Debian 12, Fedo
 
 Seul WSJT-X reste à installer à part, pour les modules FT8 et WSPR. L'AppImage ne se met pas à jour toute seule.
 Elle est construite par `appimage/construire.sh` (Docker) ; licences des composants : [appimage/LICENCES.md](appimage/LICENCES.md).
+
+### Windows 10 et 11 (64 bits)
+
+Télécharge **[SDR-Modulaire-0.1.1-Setup.exe](https://rtl-sdr.fr/telechargements/SDR-Modulaire-0.1.1-Setup.exe)** (96 Mo) et lance-le.
+Tout est dedans : Python, le pilote RTL-SDR Blog, `rtl_433`, `jt9` et `wsprd`, DeepCW. Pas de droits d'administrateur.
+
+- « Éditeur inconnu » : l'installateur n'est pas signé par un certificat payant. **Informations complémentaires → Exécuter quand même**.
+- Première clé RTL-SDR sur le PC : coche la case du pilote à la fin. Dans Zadig, choisis la clé, puis **WinUSB**.
+- Une nouvelle version est signalée au démarrage et s'installe d'un clic (menu **Aide**).
+- Pas encore sous Windows : le module Voix DMR et la source Son réseau.
+
+Construction : `windows/construire.sh` ; licences des composants : [windows/LICENCES.md](windows/LICENCES.md).
 
 ### Depuis le code
 

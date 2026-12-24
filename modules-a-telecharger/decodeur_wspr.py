@@ -28,8 +28,8 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (QComboBox, QDockWidget, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QProgressBar, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
@@ -361,7 +361,7 @@ class DecodeurWSPR(Module):
         effacer.clicked.connect(lambda: self.table.setRowCount(0))
         dossier = QPushButton("Journal")
         dossier.setToolTip(f"Ouvrir le dossier du journal CSV ({self.donnees})")
-        dossier.clicked.connect(lambda: subprocess.Popen(["xdg-open", str(self.donnees)]))
+        dossier.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.donnees))))
         self.commandes = [self.bande, self.l_locator, self.c_profond, effacer, dossier]
         layout.addLayout(self.lignes)
         self._repartir(1_000_000)

@@ -1,3 +1,5 @@
+import sys
+
 from .audio_source import SourceSonPC, lister_entrees
 from .autres_sources import SourceFichierAudio, SourceRtlTcp, SourceSonReseau
 from .base import Source
@@ -12,6 +14,9 @@ SOURCES: dict[str, type[Source]] = {
     "son_reseau": SourceSonReseau,
     "fichier_audio": SourceFichierAudio,
 }
+
+if sys.platform == "win32":         # son lu par PipeWire-Pulse (parec) : pas encore porté sous Windows
+    del SOURCES["son_reseau"]
 
 # Source simulée : réservée aux tests automatiques (tests/), jamais proposée dans l'application.
 SOURCES_ESSAI: dict[str, type[Source]] = {

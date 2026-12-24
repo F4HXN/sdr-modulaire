@@ -27,6 +27,7 @@ from ..sources.rtlsdr_source import libelle_cle, lister_cles, programmes_sur_la_
 from .afficheur import AfficheurFrequence
 from .dialogue_modules import DialogueModules
 from .dialogue_sources import TYPES as TYPES_SOURCES, DialogueSources, perso_en_service, sources_perso
+from .mise_a_jour import MiseAJour, installe_sous_windows
 from .panneau import PanneauReglages, texte_plages
 from .vue_spectre import VueSpectre
 
@@ -496,6 +497,8 @@ class FenetrePrincipale(QMainWindow):
         self._avertissement = ""
         self.lbl_source = QLabel()
         self.statusBar().addPermanentWidget(self.lbl_source)
+        if installe_sous_windows():
+            self.mise_a_jour = MiseAJour(self, menu)
         self._maj_statut()
 
         for touche, n in ((Qt.Key_Up, 1), (Qt.Key_Down, -1), (Qt.Key_PageUp, 10), (Qt.Key_PageDown, -10)):
@@ -1008,7 +1011,7 @@ class FenetrePrincipale(QMainWindow):
         menu.addSeparator()
         actuel = perso_en_service(r)
         for p in sources_perso(r):
-            detail = p.get("hote") or (p.get("chemin") or "").rsplit("/", 1)[-1]   # adresse, compte ou fichier
+            detail = p.get("hote") or (p.get("chemin") or "").rsplit("/", 1)[-1]   # adresse ou fichier
             ajouter(f"{p['nom']} — {detail}" if detail and detail != p["nom"] else p["nom"], p is actuel,
                     lambda _=False, p=p: self._utiliser_perso(p))
         menu.addSeparator()

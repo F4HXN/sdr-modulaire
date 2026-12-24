@@ -5,27 +5,86 @@
 
 Le moteur passe alors en mode audio : pas de démodulation, spectre 0–24 kHz du
 son, et les modules (décodeurs CW, SSTV, FT8, fax…) reçoivent ce son sur le
-sujet « audio » du bus. Lecture par parec (paquet pulseaudio-utils).
+sujet « audio » du bus. Lecture par parec (paquet pulseaudio-utils) ; sous Windows, par PortAudio
+(sounddevice), pour les entrées de ce PC seulement.
 """
 
 from __future__ import annotations
 
 import os
+import queue
 import shutil
 import subprocess
+import sys
 
 import numpy as np
 
 from .base import Source
 
 TAUX = 48_000
+WINDOWS = sys.platform == "win32"
 PORT_PULSE = 4713
+
+def entrees_windows() -> list[tuple[int, str]]:
+    """Entrées son de Windows : [(numéro PortAudio, nom)]. DirectSound : noms entiers, taux converti par Windows."""
+    import sounddevice as sd
+    apis = sd.query_hostapis()
+    api = next((i for i, a in enumerate(apis) if "DirectSound" in a["name"]), sd.default.hostapi)
+    return [(i, d["name"]) for i, d in enumerate(sd.query_devices()) if d["hostapi"] == api and d["max_input_channels"] > 0]
+
+
+class LecteurWindows:
+    """Entrée son de Windows en 48 kHz mono : le fil de PortAudio remplit une file que lire() vide."""
+
+    def __init__(self, entree: str) -> None:
+        import sounddevice as sd
+        numero = None
+        if entree:
+            numero = next((i for i, nom in entrees_windows() if nom == entree), None)
+            if numero is None:
+                raise RuntimeError(f"entrée son « {entree} » introuvable")
+        self.file: queue.Queue = queue.Queue(maxsize=100)       # 2 s de son au plus
+        self.reste = np.zeros(0, np.float32)
+        self.flux = sd.InputStream(samplerate=TAUX, channels=1, dtype="float32", device=numero,
+                                   blocksize=960, callback=self._recu)
+        self.flux.start()
+
+    def _recu(self, donnees, _trames, _temps, _etat) -> None:
+        if self.file.full():                    # lecture en retard : on jette le plus ancien
+            try:
+                self.file.get_nowait()
+            except queue.Empty:
+                pass
+        self.file.put_nowait(donnees[:, 0].copy())
+
+    def lire(self, n: int) -> np.ndarray:
+        morceaux, total = [self.reste], len(self.reste)
+        while total < n:
+            try:
+                bloc = self.file.get(timeout=3)
+            except queue.Empty:
+                raise RuntimeError("le son s'est arrêté (entrée débranchée ?)") from None
+            morceaux.append(bloc)
+            total += len(bloc)
+        son = np.concatenate(morceaux)
+        self.reste = son[n:]
+        return son[:n]
+
+    def fermer(self) -> None:
+        self.flux.abort()
+        self.flux.close()
+
 
 def lister_entrees() -> list[dict]:
     """Entrées son de ce PC : [{"nom", "description"}], micros et cartes d'abord, puis les
     sorties (« moniteurs » : ce que joue le PC, navigateur, autre logiciel…).
 
     Liste lue en texte : la sortie JSON de pactl remplace les descriptions accentuées par (null)."""
+    if WINDOWS:
+        try:
+            return [{"nom": nom, "description": nom} for _, nom in entrees_windows()]
+        except Exception:                       # aucun système de son
+            return []
     try:
         r = subprocess.run(["pactl", "list", "sources"], capture_output=True, text=True, timeout=5,
                            env={**os.environ, "LC_ALL": "C.UTF-8"})
@@ -56,11 +115,17 @@ class SourceAudio(Source):
 
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
+        self.lecteur: LecteurWindows | None = None
 
     def _commande(self) -> list[str]:
         raise NotImplementedError
 
     def ouvrir(self, taux: int, frequence: float) -> None:
+        if WINDOWS:
+            if not isinstance(self, SourceSonPC):
+                raise RuntimeError("cette source n'existe pas encore sous Windows")
+            self.lecteur = LecteurWindows(self.entree)
+            return
         if not shutil.which("parec"):
             raise RuntimeError("parec introuvable : sudo apt install pulseaudio-utils")
         self.proc = subprocess.Popen(
@@ -76,12 +141,17 @@ class SourceAudio(Source):
         raise RuntimeError(erreur or "parec s'est arrêté")
 
     def fermer(self) -> None:
+        if self.lecteur:
+            self.lecteur.fermer()
+            self.lecteur = None
         if self.proc:
             self.proc.kill()
             self.proc.wait()
             self.proc = None
 
     def lire(self, n: int) -> np.ndarray:
+        if self.lecteur:
+            return self.lecteur.lire(n)
         donnees = self.proc.stdout.read(4 * n)
         if len(donnees) < 4 * n:
             erreur = self.proc.stderr.read().decode(errors="replace").strip()

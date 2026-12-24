@@ -1,0 +1,16 @@
+PySide6_Essentials==6.12.0
+shiboken6==6.12.0
+pyqtgraph==0.14.0
+colorama==0.4.6
+numpy==2.5.5
+scipy==1.18.1
+sounddevice==0.5.6
+cffi==2.1.1
+pycparser==3.12
+pyrtlsdr==0.2.93
+setuptools==80.10.2
+onnxruntime==1.32.0
+flatbuffers==25.12.19
+protobuf==7.36.2
+packaging==26.4
+certifi==2026.11.20

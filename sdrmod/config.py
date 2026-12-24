@@ -64,6 +64,8 @@ class Reglages:
     niveau_min: float = -110.0
     niveau_max: float = -40.0
 
+    maj_auto: bool = True           # Windows : chercher une nouvelle version au démarrage
+
     modules_actifs: list = field(default_factory=list)
     geometrie: str = ""
     etat_fenetre: str = ""

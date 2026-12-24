@@ -1,0 +1,34 @@
+{
+  "python.tar.gz": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+    "sha256": "2f672c11688b2da2978d8cdad544ae6b8260e015a913f0890b57855da0d7a69d"
+  },
+  "rtl-sdr-blog.tar.gz": {
+    "url": "https://github.com/rtlsdrblog/rtl-sdr-blog/archive/refs/tags/V1.4.1.tar.gz",
+    "sha256": "ff8f00ffe2b7493cc4b7db4892b2850e2922efca8767d7cb2d56f537d1e07405"
+  },
+  "rtl_433.tar.gz": {
+    "url": "https://github.com/merbanan/rtl_433/archive/refs/tags/25.12.tar.gz",
+    "sha256": "d283ec7a41a02d398e8918b20b65df3bf684cf4478371830662004005dadcdd2"
+  },
+  "libusb.tar.bz2": {
+    "url": "https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.tar.bz2",
+    "sha256": "fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf"
+  },
+  "zadig.exe": {
+    "url": "https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe",
+    "sha256": "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b"
+  },
+  "model.onnx": {
+    "url": "https://raw.githubusercontent.com/e04/deepcw-engine/79104fbe1ea0abd09eb27c6ebf9c6bab364d0d7f/model.onnx",
+    "sha256": "cd5ee38106348ad86a8f2d40ef1ce7dccea0d7f7fbfd0f2dee0fd1a8a28773ae"
+  },
+  "model.onnx.json": {
+    "url": "https://raw.githubusercontent.com/e04/deepcw-engine/79104fbe1ea0abd09eb27c6ebf9c6bab364d0d7f/model.onnx.json",
+    "sha256": "4e7729dcc64c2a208deb28beac4ded55632d11cb70337a9c0ddce523e73bdd9c"
+  },
+  "wsjtx.exe": {
+    "url": "https://sourceforge.net/projects/wsjt-x-improved/files/WS_v3.2.1/WS-3.2.1-win64_261010.exe/download",
+    "sha256": "7bc6d6ea9a21423dcda289925b044bd7c61b40c9db76e47e118a8f575bc79cfd"
+  }
+}

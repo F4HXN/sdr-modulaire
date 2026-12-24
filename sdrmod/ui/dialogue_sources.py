@@ -8,6 +8,7 @@ son du PC (entrée au choix), son réseau, fichier audio. On peut en avoir plusi
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -16,7 +17,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QDialogButtonBo
                                QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
                                QVBoxLayout, QWidget)
 
-from ..sources import lister_entrees
+from ..sources import SOURCES, lister_entrees
 from ..sources.audio_source import PORT_PULSE
 from ..sources.autres_sources import PORT_RTL_TCP, essayer_tcp
 from ..sources.rtlsdr_source import libelle_cle, lister_cles
@@ -24,6 +25,7 @@ from ..sources.rtlsdr_source import libelle_cle, lister_cles
 EN_SERVICE = QColor("#39ff9f")
 TYPES = {"rtl_tcp": "RTL-SDR distante (rtl_tcp)", "son_pc": "Son du PC", "son_reseau": "Son réseau (PipeWire-Pulse)",
          "fichier_audio": "Fichier audio (WAV)"}
+TYPES = {t: nom for t, nom in TYPES.items() if t in SOURCES}      # celles qui existent sur ce système
 EXPLICATIONS = {
     "son_pc": "Son déjà démodulé, lu sur une entrée son de ce PC : micro, carte son reliée à un récepteur, "
               "ou ce que joue le PC (navigateur, autre logiciel).",
@@ -317,8 +319,11 @@ class DialogueSources(QDialog):
                                   f"<br><br>{EXPLICATIONS[x['type']]}")
         else:
             self.l_detail.setText("Aucune clé RTL-SDR détectée.<br><br>Branche la clé puis clique « Actualiser ». "
-                                  "Si elle n'apparaît toujours pas, un autre logiciel l'utilise peut-être, ou le "
-                                  "pilote DVB-T du système la bloque (blacklist dvb_usb_rtl28xxu).")
+                                  "Si elle n'apparaît toujours pas, " + (
+                                  "installe son pilote : menu Démarrer → SDR Modulaire → Pilote de la clé RTL-SDR."
+                                  if sys.platform == "win32" else
+                                  "un autre logiciel l'utilise peut-être, ou le pilote DVB-T du système la bloque "
+                                  "(blacklist dvb_usb_rtl28xxu)."))
         self.b_materiel.setVisible(genre == "cle")
         self.b_modifier.setEnabled(genre == "perso")
         self.b_supprimer.setEnabled(genre == "perso")

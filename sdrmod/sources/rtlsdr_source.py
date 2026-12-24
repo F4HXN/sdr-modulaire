@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import time
 from collections import deque
@@ -143,7 +144,15 @@ class SourceRtlSdr(Source):
                 "et « pip install pyrtlsdr »."
             ) from exc
         self.index = choisir_index(lister_cles(), self.serie, self.index)
-        self.sdr = RtlSdr(self.index)
+        try:
+            self.sdr = RtlSdr(self.index)
+        except OSError as exc:
+            if sys.platform != "win32":
+                raise
+            raise RuntimeError(
+                "la clé ne s'ouvre pas. Au premier branchement, installez son pilote : menu Démarrer → "
+                "SDR Modulaire → Pilote de la clé RTL-SDR. S'il est déjà installé, fermez l'autre logiciel "
+                f"qui utilise la clé.\n({exc})") from exc
         self.sdr.sample_rate = taux
         self.sdr.center_freq = int(frequence)
         self._ppm = 0
