@@ -72,6 +72,20 @@ def poser_deepcw():
 
 if '--auto-controle' in sys.argv[1:]:
     runpy.run_path(str(app / 'controle.py'), run_name='__main__')
+elif '--preparer' in sys.argv[1:]:
+    # Par l'installateur : tout charger une fois. Python compile ses fichiers et Windows les analyse ici, sous la
+    # barre de progression, et pas au premier démarrage, qui prenait plus d'une minute sans rien afficher.
+    os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+    from PySide6.QtWidgets import QApplication
+    import sdrmod.ui.fenetre                                # noqa: F401
+    from sdrmod.modules import DOSSIERS_MODULES, GestionnaireModules
+    _qt = QApplication([])
+    GestionnaireModules(None, [DOSSIERS_MODULES[0]]).decouvrir()
+    for dll in ('platforms/qwindows.dll', 'styles/qmodernwindowsstyle.dll'):
+        try:
+            ctypes.CDLL(str(app.parent / 'python/Lib/site-packages/PySide6/plugins' / dll))
+        except OSError:
+            pass
 else:
     # icône et regroupement propres dans la barre des tâches
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p('F4HXN.SDRModulaire'))

@@ -111,6 +111,10 @@ Section
   SetOutPath "$INSTDIR"
   File /r "${APP}\*.*"
   WriteUninstaller "$INSTDIR\Desinstaller.exe"
+  SetDetailsPrint both
+  DetailPrint "Préparation du premier démarrage (une minute environ)…"
+  nsExec::Exec /TIMEOUT=150000 '"$INSTDIR\python\python.exe" -I -X utf8 "$INSTDIR\app\lanceur.py" --preparer'
+  Pop $R2       ; sans effet sur l'installation : au pire, le premier démarrage est lent
   CreateDirectory "$SMPROGRAMS\SDR Modulaire"
   CreateShortCut "$SMPROGRAMS\SDR Modulaire\SDR Modulaire.lnk" "$INSTDIR\SDR-Modulaire.exe"
   CreateShortCut "$SMPROGRAMS\SDR Modulaire\Pilote de la clé RTL-SDR (Zadig).lnk" "$INSTDIR\outils\zadig.exe"
